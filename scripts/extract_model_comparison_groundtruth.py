@@ -1,41 +1,54 @@
 #!/usr/bin/env python
 """
-Extract Ground-Truth Labels for Model Comparison Study.
-======================================================
+Extract Ground-Truth Labels for the Dense (Slice- and Patch-Level) Probes.
+==========================================================================
 
-Loads ReXGroundingCT and TotalSegmentator .nii.gz masks for the
-414 ReXGroundingCT-annotated scans in the validation split of CT-RATE-huggingface-downloads,
-and pre-computes:
+Loads ReXGroundingCT and TotalSegmentator .nii.gz masks for the 414
+ReXGroundingCT-annotated scans of the CT-RATE validation split and writes
+labels on the exact view each encoder sees (view-aligned).
 
-  For ReXGroundingCT (14 classes, multi-label):
-    - Slice-level binary labels: [D, 14] per volume
-    - Patch-level binary labels: [D, 14, grid, grid] per volume
-      (mask downsampled to ViT patch grid)
+The encoders see each slice through Cropped256Preprocessor: a body-cropped
+square, roi_align-resized to 256 x 256 (then nearest-resized to 252 for patch-14
+DINOv2), one crop box per chunk of 256 slices. The masks go through the same
+resampling (model_comparison_view.TokenPooler with the same boxes), so token t of
+the 16 x 16 (or 18 x 18) grid gets the fraction of its footprint covered by each
+class.
 
-  For TotalSegmentator (104 organ classes, multi-class):
-    - Slice-level multi-class labels: [D] per volume (organ ID per slice)
-    - Patch-level multi-class labels: [D, grid, grid] per volume
+  ReXGroundingCT: 14 finding categories (REX_CLASSES order; mask channel f is
+    finding f of the JSON entry, mapped to its category).
+  TotalSegmentator: the 117 classes of the TotalSegmentator v2 "total" task
+    (CT-RATE ts_total, TotalSegmentator 2.7.0); column k is label ID k + 1
+    (TOTALSEG_CLASSES). Background (ID 0) is not a column.
 
-Volume selection is driven by the ReXGroundingCT JSON metadata — only
-scans with ReX annotations are used. A 70/10/20 patient-level
-(train/val/test) split is applied.
+Output ({output_dir}/{rex,totalseg}/{volume_base}.npz, e.g. valid_1_a_1.npz):
+    crop_boxes   [D, 4] int32    roi_align box per slice (r0, r1, c0, c1)
+    patch_slices [S] int32       slices with patch labels: 0, step, 2*step, ...
+    cls_g{G}     [D, C] float32  coverage of the whole view (G = 16, 18)
+    patch_g{G}   [S, G*G, C] float32  coverage per token, row-major token order
+Values are area fractions in [0, 1]. Probes evaluate binary presence
+(coverage > 0); see run_model_comparison_probes.py.
 
-Results are saved as a single .npz per volume to:
-    {output_dir}/rex/{volume_name}.npz
-    {output_dir}/totalseg/{volume_name}.npz
-
-If the output already exists for a volume, it is skipped (resume support).
+Also writes volume_names.json, patient_splits.json (deterministic 70/10/20
+patient-level split, seed 42), classes.json and gt_summary.json (which includes
+the ReX finding-index check). Existing per-volume outputs are skipped (resume).
 
 Usage:
     python scripts/extract_model_comparison_groundtruth.py \
-        --output-dir /app/project/ibi-staff/CT-JEPA/public/outputs/model_comparison_groundtruth/
+        --output-dir $DALECT_OUTPUT_ROOT/dense_probes/groundtruth \
+        --rex-json $DALECT_DATA_ROOT/ReXGroundingCT/MLHC_dataset_version.json \
+        --rex-masks-dir $DALECT_DATA_ROOT/ReXGroundingCT/segmentations \
+        --hu-dir $DALECT_DATA_ROOT/CT-RATE_valid_hu \
+        --totalseg-dir $DALECT_DATA_ROOT/TotalSegmentator/valid
 """
 
 import argparse
 import json
 import os
 import re
+import socket
 import sys
+import time
+from multiprocessing import Pool
 from pathlib import Path
 
 import nibabel as nib
@@ -46,6 +59,11 @@ from tqdm import tqdm
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.insert(0, parent_dir)
+sys.path.insert(0, current_dir)
+
+from model_comparison_view import (  # noqa: E402
+    GRIDS, TokenPooler, patch_slice_indices, volume_crop_boxes,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -57,8 +75,9 @@ REX_CLASSES = [
     "2a", "2b", "2c", "2d", "2e", "2f", "2g", "2h",
 ]
 
-# TotalSegmentator organ classes (104 total)
-# These are the standard TotalSegmentator v2 labels
+# TotalSegmentator v2 "total" task (117 classes): TOTALSEG_CLASSES[k] is label ID k + 1.
+# Matches the CT-RATE ts_total masks (TotalSegmentator 2.7.0); verified on the data by
+# mean HU per ID (IDs 10-14 lungs near -800 HU, vertebrae/ribs 400-600 HU, 51 heart 40 HU).
 TOTALSEG_CLASSES = [
     "spleen", "kidney_right", "kidney_left", "gallbladder",
     "liver", "stomach", "pancreas", "adrenal_gland_right",
@@ -85,6 +104,7 @@ TOTALSEG_CLASSES = [
     "gluteus_maximus_left", "gluteus_maximus_right", "gluteus_medius_left",
     "gluteus_medius_right", "gluteus_minimus_left", "gluteus_minimus_right",
     "autochthon_left", "autochthon_right", "iliopsoas_left", "iliopsoas_right",
+    "brain", "skull",
     "rib_left_1", "rib_left_2", "rib_left_3", "rib_left_4",
     "rib_left_5", "rib_left_6", "rib_left_7", "rib_left_8",
     "rib_left_9", "rib_left_10", "rib_left_11", "rib_left_12",
@@ -93,15 +113,7 @@ TOTALSEG_CLASSES = [
     "rib_right_9", "rib_right_10", "rib_right_11", "rib_right_12",
     "sternum", "costal_cartilages",
 ]
-
-# Patch grid sizes for each model at 256x256 input
-PATCH_GRID_SIZES = {
-    "lejepa_0": 16,      # patch_size=16, 256/16=16
-    "lejepa_1s": 18,     # patch_size=14, 256/14≈18 (actually 18.28, floor to 18)
-    "lejepa_2s": 16,     # patch_size=16, 256/16=16
-    "lejepa_1s_v2": 16,  # patch_size=16 (2S arch), 256/16=16
-    "dinov2_ct": 18,     # patch_size=14, 256/14≈18
-}
+NUM_TS = len(TOTALSEG_CLASSES)    # 117
 
 
 # ---------------------------------------------------------------------------
@@ -140,258 +152,146 @@ def _get_finding_to_class_for_scan(entry: dict, cat_to_idx: dict) -> dict:
     return mapping
 
 
-def _resolve_volume_path(filename: str, ct_volumes_dir: str) -> str:
-    """Convert mask filename to CT volume path."""
-    base = filename.replace(".nii.gz", "")
-    parts = base.split("_")
-    split_prefix = parts[0]
-    patient_id = parts[1]
-    study_id = "_".join(parts[1:3])
-    return os.path.join(
-        ct_volumes_dir, split_prefix,
-        f"{split_prefix}_{patient_id}",
-        f"{split_prefix}_{study_id}",
-        filename,
-    )
+# ---------------------------------------------------------------------------
+# View-aligned ground truth
+# ---------------------------------------------------------------------------
+
+def _save_npz(path, **arrays):
+    """Compressed .npz via temp file + rename; group-readable on a shared file system."""
+    tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as fh:
+        np.savez_compressed(fh, **arrays)
+    os.replace(tmp, path)
+    os.chmod(path, 0o664)
 
 
-def extract_rex_groundtruth(
-    rex_json_path: str,
-    masks_dir: str,
-    ct_volumes_dir: str,
-    volume_names: list,
-    output_dir: str,
-    patch_grid_sizes: dict,
-):
-    """
-    Extract ReX slice-level and patch-level labels for each volume.
+def _view_gt_volume(job):
+    """Labels of one volume on every token grid in GRIDS. Returns a summary dict."""
+    vol, paths, finding_to_class, n_json, rex_pixels, step, out_dir = job
+    base = vol.replace(".nii.gz", "")
+    outs = {t: os.path.join(out_dir, t, base + ".npz") for t in ("rex", "totalseg")}
+    if all(os.path.exists(p) for p in outs.values()):
+        return {"volume": vol, "status": "exists"}
+    t0 = time.time()
+    try:
+        hu = np.load(paths["hu"])                                       # [D, H, W], HU
+        D, H, W = hu.shape
+        boxes = volume_crop_boxes(hu)
+        keep = patch_slice_indices(D, step)
+        del hu
 
-    Saves: {output_dir}/rex/{volume_name}.npz with keys:
-        - cls_labels: [D, 14] float32 (slice-level multi-label)
-        - patch_labels_{model}: [D, 14, grid, grid] bool (patch-level, per model)
-    """
-    os.makedirs(os.path.join(output_dir, "rex"), exist_ok=True)
+        ts = np.asarray(nib.load(paths["ts"]).dataobj)                  # [H, W, D]
+        if ts.ndim == 4:
+            ts = ts[..., 0]
+        ts = np.ascontiguousarray(ts.transpose(2, 0, 1))                # [D, H, W]
+        if ts.shape != (D, H, W):
+            raise ValueError(f"TS mask {ts.shape} != CT {(D, H, W)}")
+        if ts.min() < 0 or ts.max() > NUM_TS:
+            raise ValueError(f"TS label IDs outside 0..{NUM_TS}: {ts.min()}..{ts.max()}")
 
+        rex = np.asarray(nib.load(paths["rex"]).dataobj)                # [F, H, W, D]
+        if rex.ndim != 4 or rex.shape[1:] != (H, W, D):
+            raise ValueError(f"ReX mask {rex.shape} != (F, {H}, {W}, {D})")
+        n_findings = rex.shape[0]
+        # ReX indexing check: mask channel f must be JSON finding f (same voxel count).
+        pixel_mismatch = [f for f in range(n_findings) if str(f) in rex_pixels
+                          and int(np.count_nonzero(rex[f])) != int(rex_pixels[str(f)])]
+        rex_masks = {}                                                  # class -> [D, H, W] bool
+        for f, c in finding_to_class.items():
+            if f < n_findings:
+                m = rex[f] > 0
+                rex_masks[c] = m if c not in rex_masks else (rex_masks[c] | m)
+        del rex
+        rex_masks = {c: np.ascontiguousarray(m.transpose(2, 0, 1)) for c, m in rex_masks.items()}
+
+        poolers = {}
+        res = {"rex": {}, "totalseg": {}}
+        for grid in GRIDS:
+            T = grid * grid
+            ts_cov = np.zeros((D, T, NUM_TS), np.float32)
+            rex_cov = np.zeros((D, T, len(REX_CLASSES)), np.float32)
+            for d in range(D):
+                key = (tuple(boxes[d]), grid)
+                if key not in poolers:
+                    poolers[key] = TokenPooler(boxes[d], (H, W), grid)
+                pool = poolers[key]
+                if ts[d].any():
+                    ts_cov[d] = pool.classes(ts[d], NUM_TS)
+                for c, m in rex_masks.items():
+                    if m[d].any():
+                        rex_cov[d, :, c] = pool.binary(m[d])
+            for task, cov in (("totalseg", ts_cov), ("rex", rex_cov)):
+                res[task][f"cls_g{grid}"] = cov.mean(axis=1)
+                res[task][f"patch_g{grid}"] = cov[keep]
+        for task in ("rex", "totalseg"):
+            _save_npz(outs[task], crop_boxes=boxes, patch_slices=keep, **res[task])
+        return {"volume": vol, "status": "ok", "slices": int(D), "patch_slices": int(len(keep)),
+                "shape": [int(H), int(W)], "n_findings": int(n_findings),
+                "n_findings_json": n_json, "pixel_mismatch": pixel_mismatch,
+                "seconds": round(time.time() - t0, 1)}
+    except Exception as e:  # report and continue; the summary lists failures
+        return {"volume": vol, "status": f"error: {type(e).__name__}: {e}"}
+
+
+def _init_worker():
+    import torch
+    torch.set_num_threads(1)
+
+
+def extract_view_groundtruth(volume_names, hu_dir, totalseg_dir, rex_json_path,
+                             rex_masks_dir, output_dir, patch_slice_step, workers):
+    """View-aligned ReX + TS labels for every volume (see the module docstring)."""
+    for task in ("rex", "totalseg"):
+        os.makedirs(os.path.join(output_dir, task), exist_ok=True)
     cat_to_idx = _build_finding_to_class_map(rex_json_path)
-
-    # Load all JSON entries
     with open(rex_json_path, "r") as f:
         metadata = json.load(f)
+    entries = {e["name"]: e for v in metadata.values() if isinstance(v, list) for e in v}
 
-    all_entries = []
-    for key in metadata:
-        all_entries.extend(metadata[key])
+    jobs = []
+    for vol in volume_names:
+        base = vol.replace(".nii.gz", "")
+        _, pid, scan, _ = base.split("_")[:4]
+        entry = entries[vol]
+        jobs.append((vol, {
+            "hu": os.path.join(hu_dir, base + ".npy"),
+            "ts": os.path.join(totalseg_dir, f"valid_{pid}", f"valid_{pid}_{scan}", vol),
+            "rex": os.path.join(rex_masks_dir, vol),
+        }, _get_finding_to_class_for_scan(entry, cat_to_idx), len(entry.get("categories", {})),
+            entry.get("pixels", {}), patch_slice_step, output_dir))
 
-    # Build lookup: filename -> entry
-    entry_lookup = {e["name"]: e for e in all_entries}
+    results = []
+    with Pool(workers, initializer=_init_worker) as pool:
+        for r in tqdm(pool.imap_unordered(_view_gt_volume, jobs), total=len(jobs),
+                      desc="View-aligned ground truth"):
+            results.append(r)
+            if r["status"] not in ("ok", "exists"):
+                print(f"  {r['volume']}: {r['status']}", flush=True)
 
-    volume_name_set = set(volume_names)
-    matched = 0
-
-    for vol_name in tqdm(sorted(volume_names), desc="ReX ground truth"):
-        out_path = os.path.join(output_dir, "rex", f"{vol_name}.npz")
-        if os.path.exists(out_path):
-            matched += 1
-            continue
-
-        if vol_name not in entry_lookup:
-            continue
-
-        entry = entry_lookup[vol_name]
-        finding_to_class = _get_finding_to_class_for_scan(entry, cat_to_idx)
-
-        # Load mask
-        mask_path = os.path.join(masks_dir, vol_name)
-        if not os.path.exists(mask_path):
-            continue
-
-        try:
-            img = nib.load(mask_path)
-            mask_data = img.get_fdata(dtype=np.float32)  # [F, H, W, D]
-        except Exception as e:
-            print(f"  WARNING: Could not load {mask_path}: {e}")
-            continue
-
-        if mask_data.ndim != 4:
-            print(f"  WARNING: Expected 4D mask, got {mask_data.shape} for {vol_name}")
-            continue
-
-        F, H, W, D = mask_data.shape
-        mask_data = np.transpose(mask_data, (3, 0, 1, 2))  # [D, F, H, W]
-
-        # Aggregate into 14 channels
-        mask_14 = np.zeros((D, 14, H, W), dtype=np.bool_)
-        for f_idx in range(F):
-            class_idx = finding_to_class.get(f_idx)
-            if class_idx is not None:
-                mask_14[:, class_idx, :, :] = np.logical_or(
-                    mask_14[:, class_idx, :, :],
-                    mask_data[:, f_idx, :, :] > 0.5,
-                )
-
-        # Slice-level labels: any positive pixel in slice -> positive
-        cls_labels = (mask_14.max(axis=(2, 3)) > 0).astype(np.float32)  # [D, 14]
-
-        # Patch-level labels per model grid size
-        patch_labels = {}
-        for model_key, grid_size in patch_grid_sizes.items():
-            # Resize mask from [D, 14, H, W] to [D, 14, grid, grid]
-            # Use max pooling: if any pixel in the patch cell is positive, label positive
-            patch_mask = np.zeros((D, 14, grid_size, grid_size), dtype=np.bool_)
-            for d in range(D):
-                for c in range(14):
-                    if mask_14[d, c].any():
-                        # Downsample via block reduce (max)
-                        h_ratio = H / grid_size
-                        w_ratio = W / grid_size
-                        for gi in range(grid_size):
-                            for gj in range(grid_size):
-                                h_start = int(gi * h_ratio)
-                                h_end = int((gi + 1) * h_ratio)
-                                w_start = int(gj * w_ratio)
-                                w_end = int((gj + 1) * w_ratio)
-                                patch_mask[d, c, gi, gj] = mask_14[
-                                    d, c, h_start:h_end, w_start:w_end
-                                ].any()
-            patch_labels[f"patch_labels_{model_key}"] = patch_mask
-
-        save_dict = {"cls_labels": cls_labels}
-        save_dict.update(patch_labels)
-
-        np.savez_compressed(out_path, **save_dict)
-        matched += 1
-
-    print(f"[ReX] Processed {matched}/{len(volume_names)} volumes")
-
-
-# ---------------------------------------------------------------------------
-# TotalSegmentator Ground Truth Extraction
-# ---------------------------------------------------------------------------
-
-def extract_totalseg_groundtruth(
-    totalseg_dir: str,
-    volume_names: list,
-    output_dir: str,
-    patch_grid_sizes: dict,
-):
-    """
-    Extract TotalSegmentator slice-level and patch-level labels.
-
-    Produces 118-class multi-label soft labels (fractional coverage per organ)
-    that exactly match the auxiliary head formulation in SoftLabelSupervisionHead.
-    Each label value is the fraction of pixels in the region (slice or patch cell)
-    belonging to that organ class, making this a direct test of the pre-training
-    auxiliary objective.
-
-    TotalSegmentator masks follow the directory structure:
-        {totalseg_dir}/{patient_id}/{patient_id}_{scan_id}/{patient_id}_{scan_id}_{recon_id}.nii.gz
-
-    Volume names follow the pattern: {split}_{patient_id}_{scan_id}_{recon_id}.nii.gz
-    e.g., valid_1_a_1.nii.gz -> valid_1/valid_1_a/valid_1_a_1.nii.gz
-
-    Saves: {output_dir}/totalseg/{volume_name}.npz with keys:
-        - cls_labels: [D, 118] float32 (fractional organ coverage per slice)
-        - patch_labels_{model}: [D, 118, grid, grid] float32 (fractional coverage per patch cell)
-    """
-    NUM_TS_CLASSES = 118  # Matches SoftLabelSupervisionHead.num_ts_classes
-    os.makedirs(os.path.join(output_dir, "totalseg"), exist_ok=True)
-
-    matched = 0
-
-    for vol_name in tqdm(sorted(volume_names), desc="TotalSegmentator ground truth"):
-        out_path = os.path.join(output_dir, "totalseg", f"{vol_name}.npz")
-        if os.path.exists(out_path):
-            matched += 1
-            continue
-
-        # Parse volume name: {split}_{patient_id}_{scan_id}_{recon_id}
-        # e.g., "valid_1_a_1.nii.gz" -> split="valid", pid="1", scan="a", recon="1"
-        base = vol_name.replace(".nii.gz", "").replace(".npy", "")
-        parts = base.split("_")
-        if len(parts) < 4:
-            print(f"  WARNING: Unexpected volume name format: {vol_name}")
-            continue
-
-        split_prefix = parts[0]  # e.g., "valid"
-        patient_id = parts[1]    # e.g., "1"
-        scan_id = parts[2]       # e.g., "a"
-        recon_id = parts[3]      # e.g., "1"
-
-        # Build path: {totalseg_dir}/{patient_id}/{patient_id}_{scan_id}/{patient_id}_{scan_id}_{recon_id}.nii.gz
-        # Note: the actual directory uses patient_id without split prefix
-        seg_path = os.path.join(
-            totalseg_dir,
-            f"{split_prefix}_{patient_id}",
-            f"{split_prefix}_{patient_id}_{scan_id}",
-            f"{split_prefix}_{patient_id}_{scan_id}_{recon_id}.nii.gz",
-        )
-
-        if not os.path.exists(seg_path):
-            continue
-
-        try:
-            img = nib.load(seg_path)
-            # Use np.asarray to handle integer NIfTI data directly
-            # (get_fdata with dtype=np.int32 fails because it expects float)
-            seg_data = np.asarray(img.dataobj, dtype=np.int32)  # [H, W, D]
-        except Exception as e:
-            print(f"  WARNING: Could not load {seg_path}: {e}")
-            continue
-
-        if seg_data.ndim == 3:
-            seg_data = np.transpose(seg_data, (2, 0, 1))  # [D, H, W]
-        elif seg_data.ndim == 4:
-            seg_data = seg_data[..., 0]  # Take first channel if 4D
-            seg_data = np.transpose(seg_data, (2, 0, 1))
-
-        D, H, W = seg_data.shape
-
-        # Slice-level: multi-label soft labels (fractional coverage per organ)
-        # For each slice, compute what fraction of foreground pixels belong to each organ class.
-        # Organ IDs are 1-indexed (0 = background). We produce a [D, 118] float32 array.
-        cls_labels = np.zeros((D, NUM_TS_CLASSES), dtype=np.float32)
-        for d in range(D):
-            slice_data = seg_data[d]
-            fg_mask = slice_data > 0
-            fg_pixels = slice_data[fg_mask]
-            if len(fg_pixels) > 0:
-                unique, counts = np.unique(fg_pixels, return_counts=True)
-                total_fg = len(fg_pixels)
-                for organ_id, count in zip(unique, counts):
-                    if 1 <= organ_id <= NUM_TS_CLASSES:
-                        cls_labels[d, organ_id - 1] = count / total_fg
-
-        # Patch-level labels per model grid size
-        # For each patch cell, compute fractional organ coverage as a [118] vector.
-        patch_labels = {}
-        for model_key, grid_size in patch_grid_sizes.items():
-            patch_mask = np.zeros((D, NUM_TS_CLASSES, grid_size, grid_size), dtype=np.float32)
-            for d in range(D):
-                h_ratio = H / grid_size
-                w_ratio = W / grid_size
-                for gi in range(grid_size):
-                    for gj in range(grid_size):
-                        h_start = int(gi * h_ratio)
-                        h_end = int((gi + 1) * h_ratio)
-                        w_start = int(gj * w_ratio)
-                        w_end = int((gj + 1) * w_ratio)
-                        cell = seg_data[d, h_start:h_end, w_start:w_end]
-                        fg_cell = cell[cell > 0]
-                        if len(fg_cell) > 0:
-                            unique, counts = np.unique(fg_cell, return_counts=True)
-                            total_fg = len(fg_cell)
-                            for organ_id, count in zip(unique, counts):
-                                if 1 <= organ_id <= NUM_TS_CLASSES:
-                                    patch_mask[d, organ_id - 1, gi, gj] = count / total_fg
-            patch_labels[f"patch_labels_{model_key}"] = patch_mask
-
-        save_dict = {"cls_labels": cls_labels}
-        save_dict.update(patch_labels)
-
-        np.savez_compressed(out_path, **save_dict)
-        matched += 1
-
-    print(f"[TotalSegmentator] Processed {matched}/{len(volume_names)} volumes")
+    ok = [r for r in results if r["status"] == "ok"]
+    summary = {
+        "n_volumes": len(volume_names),
+        "n_written": len(ok),
+        "n_existing": sum(r["status"] == "exists" for r in results),
+        "failed": {r["volume"]: r["status"] for r in results if r["status"] not in ("ok", "exists")},
+        "rex_pixel_count_mismatch": {r["volume"]: r["pixel_mismatch"] for r in ok if r["pixel_mismatch"]},
+        "rex_finding_count_mismatch": {r["volume"]: [r["n_findings"], r["n_findings_json"]]
+                                       for r in ok if r["n_findings"] != r["n_findings_json"]},
+        "slices_written": sum(r["slices"] for r in ok),
+        "patch_slices_written": sum(r["patch_slices"] for r in ok),
+        "patch_slice_step": patch_slice_step,
+        "grids": {str(g): {"view": v, "patch": p} for g, (v, p) in GRIDS.items()},
+        "per_volume": sorted(ok, key=lambda r: r["volume"]),
+    }
+    path = os.path.join(output_dir, "gt_summary.json")
+    with open(path, "w") as f:
+        json.dump(summary, f, indent=1)
+    os.chmod(path, 0o664)
+    print(f"[view GT] written {summary['n_written']}, existing {summary['n_existing']}, "
+          f"failed {len(summary['failed'])}; ReX pixel-count mismatches: "
+          f"{len(summary['rex_pixel_count_mismatch'])}, finding-count mismatches: "
+          f"{len(summary['rex_finding_count_mismatch'])}")
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -426,31 +326,31 @@ def _get_rex_validation_volumes(rex_json_path: str) -> list:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract ground-truth labels for model comparison study"
+        description="Extract view-aligned ground-truth labels for the model comparison study"
     )
     parser.add_argument(
         "--output-dir", type=str,
-        default="/app/project/ibi-staff/CT-JEPA/public/outputs/model_comparison_groundtruth/",
+        required=True,
         help="Output directory for ground truth .npz files"
     )
     parser.add_argument(
         "--rex-json", type=str,
-        default="/app/data/ReXGroundingCT/MLHC_dataset_version.json",
-        help="Path to ReX MLHC_dataset_version.json"
+        required=True,
+        help="ReXGroundingCT dataset JSON (MLHC_dataset_version.json: finding categories per scan)"
     )
     parser.add_argument(
         "--rex-masks-dir", type=str,
-        default="/app/data/ReXGroundingCT/segmentations",
+        required=True,
         help="Directory containing ReX segmentation masks"
     )
     parser.add_argument(
-        "--ct-volumes-dir", type=str,
-        default="/app/data/CT-RATE-huggingface-downloads/dataset/train_valid",
-        help="Root directory for CT-RATE-huggingface-downloads volumes"
+        "--hu-dir", type=str,
+        required=True,
+        help="HU .npy volumes the encoders read (crop boxes are computed from these)"
     )
     parser.add_argument(
         "--totalseg-dir", type=str,
-        default="/app/project/ibi-staff/CT-JEPA/Process_CT-RATE/UPDATES_CT-RATE/ts_seg/ts_total/valid_fixed/",
+        required=True,
         help="Directory containing TotalSegmentator segmentations"
     )
     parser.add_argument(
@@ -458,12 +358,16 @@ def main():
         help="Random seed for train/val/test split"
     )
     parser.add_argument(
-        "--skip-rex", action="store_true",
-        help="Skip ReX ground truth extraction"
+        "--patch-slice-step", type=int, default=4,
+        help="Patch labels for every N-th slice (must match the embedding --patch-slice-step)"
     )
     parser.add_argument(
-        "--skip-totalseg", action="store_true",
-        help="Skip TotalSegmentator ground truth extraction"
+        "--workers", type=int, default=8,
+        help="Worker processes (one volume each)"
+    )
+    parser.add_argument(
+        "--limit-per-split", type=int, default=None,
+        help="Tests only: process the first N volumes of each split"
     )
     args = parser.parse_args()
 
@@ -475,12 +379,6 @@ def main():
     print(f"Loading ReX validation volumes from {args.rex_json}...")
     volume_names = _get_rex_validation_volumes(args.rex_json)
     print(f"Found {len(volume_names)} ReX-annotated validation volumes")
-
-    # Save the volume list for reference (used by embedding generation)
-    vol_list_path = os.path.join(args.output_dir, "volume_names.json")
-    with open(vol_list_path, "w") as f:
-        json.dump(volume_names, f, indent=2)
-    print(f"Saved volume list to {vol_list_path}")
 
     # --- Patient-level train/val/test split (70/10/20) ---
     # Extract patient ID from volume name: e.g., "valid_1_a_1.nii.gz" -> "1"
@@ -528,32 +426,37 @@ def main():
     print(f"  Val:   {len(split_assignments['val'])} volumes ({len(val_pids)} patients)")
     print(f"  Test:  {len(split_assignments['test'])} volumes ({len(test_pids)} patients)")
 
-    # Extract ReX ground truth
-    if not args.skip_rex:
-        print("\n" + "=" * 60)
-        print("Extracting ReXGroundingCT ground truth...")
-        print("=" * 60)
-        extract_rex_groundtruth(
-            rex_json_path=args.rex_json,
-            masks_dir=args.rex_masks_dir,
-            ct_volumes_dir=args.ct_volumes_dir,
-            volume_names=volume_names,
-            output_dir=args.output_dir,
-            patch_grid_sizes=PATCH_GRID_SIZES,
-        )
+    if args.limit_per_split:
+        volume_names = sorted(v for s in ("train", "val", "test")
+                              for v in sorted(split_assignments[s])[:args.limit_per_split])
+        print(f"--limit-per-split {args.limit_per_split}: {len(volume_names)} volumes")
 
-    # Extract TotalSegmentator ground truth
-    if not args.skip_totalseg:
-        print("\n" + "=" * 60)
-        print("Extracting TotalSegmentator ground truth...")
-        print("=" * 60)
-        extract_totalseg_groundtruth(
-            totalseg_dir=args.totalseg_dir,
-            volume_names=volume_names,
-            output_dir=args.output_dir,
-            patch_grid_sizes=PATCH_GRID_SIZES,
-        )
+    # Volume list read by the embedding script (--volume-list)
+    vol_list_path = os.path.join(args.output_dir, "volume_names.json")
+    with open(vol_list_path, "w") as f:
+        json.dump(volume_names, f, indent=2)
+    with open(os.path.join(args.output_dir, "classes.json"), "w") as f:
+        json.dump({"rex": REX_CLASSES, "totalseg": TOTALSEG_CLASSES,
+                   "totalseg_label_ids": list(range(1, NUM_TS + 1))}, f, indent=1)
+    for name in ("patient_splits.json", "volume_names.json", "classes.json"):
+        os.chmod(os.path.join(args.output_dir, name), 0o664)
 
+    print("\n" + "=" * 60)
+    print(f"View-aligned ReX + TotalSegmentator labels, grids {sorted(GRIDS)}, "
+          f"patch labels every {args.patch_slice_step} slices, {args.workers} workers")
+    print("=" * 60)
+    summary = extract_view_groundtruth(
+        volume_names=volume_names,
+        hu_dir=args.hu_dir,
+        totalseg_dir=args.totalseg_dir,
+        rex_json_path=args.rex_json,
+        rex_masks_dir=args.rex_masks_dir,
+        output_dir=args.output_dir,
+        patch_slice_step=args.patch_slice_step,
+        workers=args.workers,
+    )
+    if summary["failed"]:
+        sys.exit(f"{len(summary['failed'])} volumes failed; see gt_summary.json")
     print("\nDone!")
 
 

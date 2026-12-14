@@ -59,7 +59,7 @@ def initialize_ddp_accelerator_from_config(config) -> Accelerator:
         
         # Key fix: Initialize with device_id parameter
         # NCCL op timeout defaults to 600s; allow overriding via env to absorb
-        # /project I/O stalls on the shared filesystem (default preserves prior
+        # I/O stalls on a shared file system (default preserves prior
         # behavior).
         nccl_timeout_s = int(os.environ.get('NCCL_TIMEOUT_S', '600'))
         dist.init_process_group(
@@ -392,4 +392,3 @@ def setup_accelerate_seed(accelerator, config):
 # warmup_iterations %30 of max_iterations or  max_iterations * 0.3
 # warmup_teacher_temp_iterations == max_iterations 
 #  
-#python clearml_training_wrapper.py  --dataset_path /pscratch/scheu2_dgxbdsa24/neuropath_dataset --do_distillation False --distribution_type ddp --model_name clearml_test --global_batch_size 128 --max_iterations 5000 --gradient_checkpointing_enable False --use_lora False --freeze_backbone_layers 0 --warmup_iterations 1500 --momentum_teacher 0.999 --ibot_separate_head False --save_checkpoint_frequency 1000 --model_type facebook/dinov2-base 

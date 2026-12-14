@@ -1,59 +1,38 @@
 #!/usr/bin/env python
 """
-Model Comparison Study: Unified Linear Probe Training + Visualization.
+Slice-level and patch-level linear probes on frozen encoders (paper: Sec. 4.1.1,
+Appendix C).
 =====================================================================
 
-Trains simple linear probes (CLS and patch-level) on pre-extracted
-embeddings from all 4 backbones, using pre-computed ground truth labels
-for ReXGroundingCT or TotalSegmentator.
-
-For each (model, probe_type) combination, runs a grid search over
-learning rates, selects the best LR by validation AUPRC (both ReX and
-TotalSegmentator use multi-label BCE), and saves results.
-
-After all training completes, generates visualization plots.
-
-Output Structure:
-  {save_root}/
-    {model_key}/
-      {probe_type}/
-        best_model.pth
-        best_metrics.json
-        lr_{lr}/
-          model.pth
-          metrics.json
-    figures/
-      macro_auprc_bars.png
-      per_class_heatmap.png
-      grid_search_heatmaps.png
-      summary_table.txt
+Reads the view-aligned ground truth of extract_model_comparison_groundtruth.py and
+the features of ctrate_generate_embeddings_model_comparison.py --patch-slice-step,
+fits ReXGroundingCT and TotalSegmentator probes on the [CLS] token of every slice
+and on the patch tokens of every Nth slice, and writes one best_metrics.json per
+(task, model, probe type); --consolidate writes the table (json, csv, markdown).
+The protocol is set by configs/dense_probes.yaml (see the section header below).
 
 Usage:
-  python scripts/run_model_comparison_probes.py \
-      --config configs/linear_probe_model_comparison_rex.yaml
+  # one model: ReX and TotalSegmentator probes, [CLS] and patch
+  python scripts/run_model_comparison_probes.py --config configs/dense_probes.yaml \
+      --out-root $DALECT_OUTPUT_ROOT/dense_probes --models dale_ct_d2
 
-  # Run only specific models
-  python scripts/run_model_comparison_probes.py \
-      --config configs/linear_probe_model_comparison_rex.yaml \
-      --models lejepa_0 lejepa_2s
-
-  # Run only specific probe types
-  python scripts/run_model_comparison_probes.py \
-      --config configs/linear_probe_model_comparison_rex.yaml \
-      --probe-types cls
+  # the table over every model with results
+  python scripts/run_model_comparison_probes.py --config configs/dense_probes.yaml \
+      --out-root $DALECT_OUTPUT_ROOT/dense_probes --consolidate
 """
 
 import argparse
 import json
 import os
+import socket
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from sklearn.metrics import roc_auc_score, average_precision_score, accuracy_score
 from tqdm import tqdm
 
 # --- PATH HACK ---
@@ -78,991 +57,850 @@ def load_config(path):
 
 
 # ---------------------------------------------------------------------------
-# Probe Models
+# Dense probe protocols v4/v5: view-aligned labels, standardized features
 # ---------------------------------------------------------------------------
+#
+# Selected by `protocol: dense_v4 | dense_v5` in the config
+# (configs/dense_probes.yaml uses dense_v5). Inputs:
+# the view-aligned ground truth of extract_model_comparison_groundtruth.py and the
+# features of ctrate_generate_embeddings_model_comparison.py --patch-slice-step. The
+# loader checks that both carry the same crop box for every slice and the same patch
+# slices.
+#
+# One protocol for every model; the probe method is set per probe type
+# (probe.<cls|patch>.method):
+#   sgd (v4; v5 patch probes):
+#   * features standardized with train-split mean/std (folded into the saved probe);
+#   * one linear layer, BCE, AdamW (no weight decay), 1-epoch linear warmup, cosine
+#     decay; zero weights, bias at the logit of the mean train target;
+#   * learning-rate grid from the config; the (LR, epoch) with the best validation
+#     macro AUPRC is selected and evaluated once on test;
+#   * the selected LR is retrained for plateau_check_factor x the epochs and the
+#     change in validation AUPRC is recorded (plateau evidence).
+#   l2_cv (v5 CLS probes):
+#   * one-vs-rest logistic regression with an L2 penalty lambda/2 ||W||^2 (bias not
+#     penalized) on standardized features, solved to convergence by full-batch L-BFGS:
+#     a convex problem, so the probe depends on no seed, epoch or learning rate;
+#   * lambda chosen from the config grid by patient-grouped k-fold cross-validation
+#     over train + val (macro AUPRC of the pooled out-of-fold scores), among the lambdas
+#     whose k CV fits all reached the gradient tolerance (the others are recorded as
+#     excluded), then refit on train + val (which must converge) and evaluated once on
+#     test.
+#   Why (v5): ReX findings sit in few patients, and slices of one scan share most of
+#   their CLS features, so an SGD probe memorizes training scans within an epoch and
+#   validation on 47 scans selected (LR, epoch) by noise (test AUROC 0.61-0.78 over
+#   seeds for one model).
+# Targets: TotalSegmentator coverage fractions, ReX binary presence. Evaluation,
+# both tasks: a token (or slice) is positive for a class if its coverage is > 0;
+# macro AUROC/AUPRC over the classes with >= min_positive_patients distinct positive
+# patients (v5; v4: >= min_positive_samples positive rows) and at least one negative
+# in the evaluated rows: the pooled train + val rows for the l2_cv lambda selection
+# (out-of-fold scores), the val rows for the sgd (LR, epoch) selection, the test rows
+# for test. Ranking uses logits (sigmoid saturates to ties in float32).
+# Inputs must be complete: every split volume of the label set needs features and
+# labels. Consolidation refuses l2_cv cells not converged at the selected lambda and
+# columns whose models differ in volumes or test rows; a column's test macros are taken
+# over the classes every model in it evaluates (DINOv2's 252 view has its own labels),
+# with the dropped classes listed, so only a consolidation over the final model set
+# gives final numbers.
 
-class CLSLinearProbe(nn.Module):
-    """Single linear layer on CLS token for slice-level classification."""
+class StandardizedLinearProbe(nn.Module):
+    """Linear layer on features standardized with train-split statistics."""
 
-    def __init__(self, input_dim, num_classes, task_type="multi_label"):
+    def __init__(self, input_dim, num_classes, mean, std):
         super().__init__()
-        self.classifier = nn.Linear(input_dim, num_classes)
-        self.task_type = task_type
+        self.register_buffer("mean", mean.float().clone())
+        self.register_buffer("std", std.float().clone())
+        self.linear = nn.Linear(input_dim, num_classes)
 
     def forward(self, x):
-        """
-        Args:
-            x: [B, D] CLS token embeddings
-        Returns:
-            logits: [B, num_classes]
-        """
-        return self.classifier(x)
+        return self.linear((x.float() - self.mean) / self.std)
 
 
-class PatchLinearProbe(nn.Module):
-    """Single linear layer applied per-patch for patch-level classification."""
-
-    def __init__(self, input_dim, num_classes, task_type="multi_label"):
-        super().__init__()
-        self.classifier = nn.Linear(input_dim, num_classes)
-        self.task_type = task_type
-
-    def forward(self, x):
-        """
-        Args:
-            x: [B, N_patches, D] patch token embeddings
-        Returns:
-            logits: [B, N_patches, num_classes]
-        """
-        return self.classifier(x)
-
-
-# ---------------------------------------------------------------------------
-# Data Loading
-# ---------------------------------------------------------------------------
-
-def load_embeddings_and_labels(embedding_dir, gt_dir, task, model_key,
-                                probe_type, split_file_path, seed=42):
-    """
-    Load pre-extracted embeddings and ground truth labels using a
-    pre-computed patient-level train/val/test split.
-
-    Args:
-        embedding_dir: Path to {root}/{model_key}/{method}/ directory
-        gt_dir: Path to {root}/{task}/ directory
-        task: "rex" or "totalseg"
-        model_key: e.g. "lejepa_0"
-        probe_type: "cls" or "patch"
-        split_file_path: Path to patient_splits.json (generated by
-                         extract_model_comparison_groundtruth.py)
-        seed: Random seed (unused; split is pre-determined)
-
-    Returns:
-        (train_X, train_y, val_X, val_y, test_X, test_y) as numpy arrays
-    """
-    emb_dir = Path(embedding_dir)
-    gt_dir = Path(gt_dir)
-
-    if not emb_dir.is_dir():
-        raise FileNotFoundError(f"Embedding directory not found: {emb_dir}")
-    if not gt_dir.is_dir():
-        raise FileNotFoundError(f"Ground truth directory not found: {gt_dir}")
-
-    # Load patient-level split assignments
-    with open(split_file_path, "r") as f:
-        split_assignments = json.load(f)
-
-    # Build sets of volume names per split
-    train_volumes = set(split_assignments["train"])
-    val_volumes = set(split_assignments["val"])
-    test_volumes = set(split_assignments["test"])
-
-    # Strip .nii.gz/.npy extensions for matching (embeddings are saved by base name)
-    def _base_name(v):
-        return v.replace(".nii.gz", "").replace(".npy", "")
-
-    train_bases = {_base_name(v) for v in train_volumes}
-    val_bases = {_base_name(v) for v in val_volumes}
-    test_bases = {_base_name(v) for v in test_volumes}
-
-    # Find matching files
-    emb_files = sorted(emb_dir.glob("*.npz"))
-    gt_files = sorted(gt_dir.glob("*.npz"))
-
-    emb_names = {f.stem for f in emb_files}
-    # Groundtruth files are named like "valid_1001_a_1.nii.gz.npz",
-    # so .stem gives "valid_1001_a_1.nii.gz". Strip .nii.gz to match embeddings.
-    gt_names = {f.stem.replace(".nii.gz", "") for f in gt_files}
-    common = sorted(emb_names & gt_names)
-
-    if not common:
-        raise RuntimeError(
-            f"No matching files between {emb_dir} and {gt_dir}"
-        )
-
-    # Assign each matching volume to its split
-    train_names = [n for n in common if n in train_bases]
-    val_names = [n for n in common if n in val_bases]
-    test_names = [n for n in common if n in test_bases]
-
-    print(f"Found {len(common)} matching volumes")
-    print(f"  Train: {len(train_names)} | Val: {len(val_names)} | Test: {len(test_names)}")
-
-    def _load_split(volume_names, split_label):
-        """Load embeddings and labels for a list of volume names."""
-        all_X = []
-        all_y = []
-
-        for name in tqdm(volume_names, desc=f"Loading {split_label} {probe_type} data"):
-            emb_data = np.load(str(emb_dir / f"{name}.npz"))
-            # Groundtruth files include .nii.gz in the name: "valid_1001_a_1.nii.gz.npz"
-            gt_data = np.load(str(gt_dir / f"{name}.nii.gz.npz"))
-
-            if probe_type == "cls":
-                X = emb_data["cls"]  # [D, D_emb]
-                y = gt_data["cls_labels"]  # [D] or [D, num_classes]
-            else:
-                X = emb_data["patch"]  # [D, N, D_emb]
-                patch_key = f"patch_labels_{model_key}"
-                if patch_key in gt_data:
-                    y = gt_data[patch_key]
-                else:
-                    patch_keys = [k for k in gt_data.keys() if k.startswith("patch_labels")]
-                    if patch_keys:
-                        y = gt_data[patch_keys[0]]
-                    else:
-                        continue
-
-            # Flatten slice dimension
-            if probe_type == "cls":
-                X_flat = X.reshape(-1, X.shape[-1])
-                if y.ndim == 1:
-                    y_flat = y
-                else:
-                    y_flat = y.reshape(-1, y.shape[-1])
-            else:
-                # X: [D, N_patches, D_emb] -> [D * N_patches, D_emb]
-                X_flat = X.reshape(-1, X.shape[-1])
-                # y: [D, num_classes, grid, grid] -> [D * grid * grid, num_classes]
-                if y.ndim == 4:
-                    # [D, C, G, G] -> [D, G, G, C] -> [D*G*G, C]
-                    y_flat = y.transpose(0, 2, 3, 1).reshape(-1, y.shape[1])
-                elif y.ndim == 3:
-                    # [D, C, N] -> [D*N, C]
-                    y_flat = y.transpose(0, 2, 1).reshape(-1, y.shape[1])
-                elif y.ndim == 2:
-                    y_flat = y.reshape(-1)
-                else:
-                    y_flat = y.reshape(-1, y.shape[-1])
-
-            # Validate that X and y have matching row counts
-            if X_flat.shape[0] != y_flat.shape[0]:
-                print(f"  [WARN] {name}: X rows ({X_flat.shape[0]}) != y rows "
-                      f"({y_flat.shape[0]}), skipping")
-                continue
-
-            all_X.append(X_flat)
-            all_y.append(y_flat)
-
-        if not all_X:
-            return np.array([]), np.array([])
-        return np.concatenate(all_X, axis=0), np.concatenate(all_y, axis=0)
-
-    train_X, train_y = _load_split(train_names, "train")
-    val_X, val_y = _load_split(val_names, "val")
-    test_X, test_y = _load_split(test_names, "test")
-
-    print(f"Total samples — Train: {train_X.shape[0]}, Val: {val_X.shape[0]}, Test: {test_X.shape[0]}")
-
-    return train_X, train_y, val_X, val_y, test_X, test_y
+def binary_ap_auroc(scores, labels):
+    """(AP, ROC AUC) of one class, as sklearn's average_precision_score and
+    roc_auc_score (tied scores form one threshold). scores [N] float, labels [N] bool."""
+    order = torch.argsort(scores, descending=True)
+    s = scores[order]
+    tps = torch.cumsum(labels[order].double(), 0)
+    fps = torch.arange(1, len(s) + 1, device=s.device, dtype=torch.float64) - tps
+    last = torch.ones_like(s, dtype=torch.bool)
+    last[:-1] = s[1:] != s[:-1]
+    tps, fps = tps[last], fps[last]
+    precision = tps / (tps + fps)
+    recall = tps / tps[-1]
+    ap = torch.sum(torch.diff(recall, prepend=recall.new_zeros(1)) * precision)
+    tpr = torch.cat([tps.new_zeros(1), tps / tps[-1]])
+    fpr = torch.cat([fps.new_zeros(1), fps / fps[-1]])
+    return float(ap), float(torch.trapezoid(tpr, fpr))
 
 
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
+def _valid_classes(y_bin, min_pos):
+    pos = y_bin.sum(0)
+    return (pos >= min_pos) & (pos < y_bin.shape[0])
 
-def train_probe(model, train_X, train_y, val_X, val_y, lr, total_steps,
-                eval_freq, batch_size, task_type, device):
-    """
-    Train a linear probe with SGD and cosine annealing.
 
-    Returns:
-        best_val_metric: float (AUPRC for multi_label, accuracy for multi_class)
-        best_state_dict: model state dict at best validation metric
-    """
-    model = model.to(device)
+def _valid_classes_patients(y_bin, patient, min_pat):
+    """Classes with >= min_pat distinct positive patients and >= 1 negative row."""
+    valid = torch.zeros(y_bin.shape[1], dtype=torch.bool, device=y_bin.device)
+    for c in range(y_bin.shape[1]):
+        col = y_bin[:, c]
+        valid[c] = bool((~col).any()) and torch.unique(patient[col]).numel() >= min_pat
+    return valid
 
-    if task_type == "multi_label":
-        criterion = nn.BCEWithLogitsLoss()
-        train_y_t = torch.from_numpy(train_y).float()
-        val_y_t = torch.from_numpy(val_y).float()
-    else:
-        criterion = nn.CrossEntropyLoss()
-        train_y_t = torch.from_numpy(train_y).long()
-        val_y_t = torch.from_numpy(val_y).long()
 
-    train_X_t = torch.from_numpy(train_X).float()
-    val_X_t = torch.from_numpy(val_X).float()
+def _class_rule(pcfg):
+    if pcfg.get("min_positive_patients"):
+        return f">= {pcfg['min_positive_patients']} positive patients and >= 1 negative"
+    return f">= {pcfg.get('min_positive_samples', 5)} positive rows and >= 1 negative"
 
-    optimizer = optim.SGD(model.parameters(), lr=lr, momentum=0.95, weight_decay=0)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
 
-    best_val_metric = -1.0
-    best_state_dict = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+def _class_validity(y_bin, patient, pcfg):
+    """Classes evaluated on a set of rows (y_bin, patient): by the configured rule (see
+    _class_rule), counted on exactly those rows: pooled train + val for the l2_cv CV
+    selection, val for the sgd selection, test for test."""
+    if pcfg.get("min_positive_patients"):
+        return _valid_classes_patients(y_bin, patient, int(pcfg["min_positive_patients"]))
+    return _valid_classes(y_bin, pcfg.get("min_positive_samples", 5))
 
-    n_samples = len(train_X_t)
 
-    for step in range(1, total_steps + 1):
-        # Sample random batch
-        indices = torch.randint(0, n_samples, (batch_size,))
-        x_batch = train_X_t[indices].to(device)
-        y_batch = train_y_t[indices].to(device)
+@torch.no_grad()
+def _logits(model, X, batch=65536):
+    model.eval()
+    out = torch.empty((X.shape[0], model.linear.out_features), device=X.device)
+    for i in range(0, X.shape[0], batch):
+        out[i:i + batch] = model(X[i:i + batch])
+    model.train()
+    return out
 
-        optimizer.zero_grad()
-        logits = model(x_batch)
-        loss = criterion(logits, y_batch)
+
+def _macro_auprc(scores, y_bin, valid, chunk=32):
+    """Mean AP over the valid columns, as binary_ap_auroc, sorting `chunk` columns at a time.
+    AP = sum over distinct-score thresholds of (recall gain) x precision."""
+    cols = torch.nonzero(valid).flatten()
+    if len(cols) == 0:
+        return 0.0
+    rank = torch.arange(1, scores.shape[0] + 1, device=scores.device, dtype=torch.float64)[:, None]
+    aps = []
+    for i in range(0, len(cols), chunk):
+        c = cols[i:i + chunk]
+        s, order = torch.sort(scores[:, c], dim=0, descending=True)
+        tps = torch.cumsum(torch.gather(y_bin[:, c], 0, order).double(), 0)
+        last = torch.ones_like(s, dtype=torch.bool)          # last row of each tied-score group
+        last[:-1] = s[1:] != s[:-1]
+        at_last = torch.where(last, tps, torch.zeros_like(tps))
+        prev = torch.cummax(at_last, 0).values               # tps at the previous group's end
+        prev = torch.cat([torch.zeros_like(prev[:1]), prev[:-1]])
+        gain = torch.where(last, (tps - prev) * tps / rank, torch.zeros_like(tps))
+        aps.append(gain.sum(0) / tps[-1])
+    return float(torch.cat(aps).mean())
+
+
+def macro_metrics(scores, y_bin, min_pos, class_names, train_pos=None, n_train=None, valid=None, rule=None):
+    """Macro AUROC/AUPRC over valid classes (default: >= min_pos positive rows), with
+    per-class entries."""
+    n = y_bin.shape[0]
+    pos = y_bin.sum(0).cpu().numpy()
+    valid = (_valid_classes(y_bin, min_pos) if valid is None else valid).cpu().numpy()
+    rule = rule or f">= {min_pos} positive rows and >= 1 negative"
+    per_class, aps, aucs = {}, [], []
+    for c, name in enumerate(class_names):
+        entry = {"eval_positive_count": int(pos[c]), "eval_prevalence": float(pos[c]) / n,
+                 "sufficient_data": bool(valid[c])}
+        if train_pos is not None:
+            entry["train_prevalence"] = float(train_pos[c]) / n_train
+        if valid[c]:
+            ap, auc = binary_ap_auroc(scores[:, c], y_bin[:, c])
+            entry.update(auprc=ap, auroc=auc)
+            aps.append(ap)
+            aucs.append(auc)
+        else:
+            entry["skipped_reason"] = f"{int(pos[c])} positive rows of {n}; class rule: {rule}"
+        per_class[name] = entry
+    return {"macro_auroc": float(np.mean(aucs)) if aucs else 0.0,
+            "macro_auprc": float(np.mean(aps)) if aps else 0.0,
+            "class_rule": rule,
+            "n_valid_classes": len(aps), "n_total_classes": len(class_names),
+            "n_skipped_classes": len(class_names) - len(aps), "n_eval": int(n),
+            "per_class": per_class}
+
+
+def _column_mean(Y, batch=1 << 20):
+    total = torch.zeros(Y.shape[1], dtype=torch.float64, device=Y.device)
+    for i in range(0, Y.shape[0], batch):
+        total += Y[i:i + batch].double().sum(0)
+    return total / Y.shape[0]
+
+
+def _mean_std(X, batch=1 << 18):
+    s = torch.zeros(X.shape[1], dtype=torch.float64, device=X.device)
+    s2 = torch.zeros_like(s)
+    for i in range(0, X.shape[0], batch):
+        x = X[i:i + batch].double()
+        s += x.sum(0)
+        s2 += (x * x).sum(0)
+    mean = s / X.shape[0]
+    std = (s2 / X.shape[0] - mean * mean).clamp_min(0).sqrt().clamp_min(1e-6)
+    return mean.float(), std.float()
+
+
+def train_probe_v4(X, Y, Xv, Yv, valid_v, mean, std, lr, epochs, batch_size, seed):
+    """Train one probe; returns (best val macro AUPRC, best state dict, best epoch, curve)."""
+    torch.manual_seed(seed)
+    device = X.device
+    model = StandardizedLinearProbe(X.shape[1], Y.shape[1], mean, std).to(device)
+    with torch.no_grad():
+        p = _column_mean(Y).clamp(1e-4, 1 - 1e-4)
+        model.linear.weight.zero_()
+        model.linear.bias.copy_(torch.log(p / (1 - p)).float())
+    opt = optim.AdamW(model.linear.parameters(), lr=lr, weight_decay=0.0)
+    steps = (X.shape[0] + batch_size - 1) // batch_size
+    total = epochs * steps
+    sched = optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min(1.0, (s + 1) / steps) * 0.5 * (1 + np.cos(np.pi * min(s, total) / total)))
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    best, curve = (-1.0, None, 0), []
+    for epoch in range(1, epochs + 1):
+        perm = torch.randperm(X.shape[0], device=device, generator=gen)
+        for s in range(steps):
+            idx = perm[s * batch_size:(s + 1) * batch_size]
+            loss = nn.functional.binary_cross_entropy_with_logits(model(X[idx]), Y[idx].float())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+        val = _macro_auprc(_logits(model, Xv), Yv, valid_v)
+        curve.append(round(val, 5))
+        if val > best[0]:
+            best = (val, {k: v.detach().clone() for k, v in model.state_dict().items()}, epoch)
+    return best[0], best[1], best[2], curve
+
+
+def _l2_basis(Xs):
+    """Eigendecomposition of the standardized feature covariance: (Xs @ V, V, eigenvalues),
+    the coordinates fit_l2_logreg preconditions in (shared by every lambda of a path)."""
+    evals, V = torch.linalg.eigh(Xs.T @ Xs / Xs.shape[0])
+    return Xs @ V, V, evals.clamp_min(0)
+
+
+def fit_l2_logreg(Xv, V, evals, Y, lam, W0=None, b0=None, max_iter=1000, tol=1e-8, chunk=50):
+    """argmin over (W, b) of  sum_c mean_n BCE(z_nc, y_nc) + lam/2 ||W||^2,  z = Xs @ W + b
+    (bias not penalized), in float64. Xs: standardized features, passed in the covariance
+    eigenbasis (Xv = Xs @ V, eigenvalues e; see _l2_basis); Y: targets [n, C] (presence
+    or coverage). Full-batch L-BFGS (strong-Wolfe line search) on preconditioned
+    variables W = V (S * U), b = r * v with S_kc = (h_c e_k + lam)^-1/2, r_c = h_c^-1/2 and
+    h_c = p_c (1 - p_c) at the class prevalence p_c: unit curvature for the quadratic model
+    at the start, so rare classes (unpenalized bias) and correlated features do not slow
+    it down. Runs until max |gradient| over the original W, b <= tol, max_iter iterations,
+    or a stall (the line search can no longer lower the loss: a float64 resolution limit).
+    Returns float64 W [D, C], b [C] and {iterations, max_abs_grad, converged, stop}."""
+    n, d = Xv.shape
+    Yd = Y.double()
+    p = Yd.mean(0).clamp(1e-4, 1 - 1e-4)
+    h = p * (1 - p)
+    S, r = (h[None, :] * evals[:, None] + lam).rsqrt(), h.rsqrt()
+    if W0 is None:
+        W0 = torch.zeros(d, Y.shape[1], dtype=torch.float64, device=Xv.device)
+        b0 = torch.log(p / (1 - p))
+    U = ((V.T @ W0) / S).requires_grad_(True)
+    v = (b0 / r).clone().requires_grad_(True)
+    opt = optim.LBFGS([U, v], lr=1, max_iter=min(chunk, max_iter), max_eval=2 * min(chunk, max_iter),
+                      history_size=20, tolerance_grad=0.0, tolerance_change=0.0, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad(set_to_none=True)
+        Wr = S * U                                     # W in the eigenbasis: ||W|| = ||Wr||
+        loss = nn.functional.binary_cross_entropy_with_logits(Xv @ Wr + r * v, Yd, reduction="sum") / n
+        loss = loss + 0.5 * lam * (Wr * Wr).sum()
         loss.backward()
-        optimizer.step()
-        scheduler.step()
+        return loss
 
-        if step % eval_freq == 0 or step == total_steps:
-            val_metric = evaluate_probe(
-                model, val_X_t, val_y_t, batch_size, task_type, device
-            )
-            if val_metric > best_val_metric:
-                best_val_metric = val_metric
-                best_state_dict = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+    def grad_max():                                    # max |gradient| in the original W, b
+        closure()
+        return float(max((V @ (U.grad / S)).abs().max(), (v.grad / r).abs().max()))
 
-    return best_val_metric, best_state_dict
-
-
-@torch.no_grad()
-def evaluate_probe(model, X, y, batch_size, task_type, device):
-    """Evaluate probe and return the primary metric."""
-    model.eval()
-    all_probs = []
-    n_samples = len(X)
-
-    for i in range(0, n_samples, batch_size):
-        x_batch = X[i:i + batch_size].to(device)
-        logits = model(x_batch)
-        if task_type == "multi_label":
-            probs = torch.sigmoid(logits).cpu().numpy()
-        else:
-            probs = torch.softmax(logits, dim=-1).cpu().numpy()
-        all_probs.append(probs)
-
-    probs = np.concatenate(all_probs, axis=0)
-    y_np = y.numpy()
-
-    if task_type == "multi_label":
-        # Binarize soft labels for sklearn metrics (TotalSegmentator uses
-        # fractional coverage labels; BCE loss handles soft labels natively).
-        y_bin = (y_np > 0).astype(np.float32)
-        try:
-            metric = average_precision_score(y_bin, probs, average="macro")
-        except ValueError:
-            metric = 0.0
-    else:
-        preds = probs.argmax(axis=1)
-        metric = accuracy_score(y_np, preds)
-
-    model.train()
-    return metric
+    st = opt.state[opt._params[0]]                     # L-BFGS state, kept across chunks
+    g, it, stalled = grad_max(), 0, False
+    while g > tol and it < max_iter and not stalled:
+        want = min(chunk, max_iter - it)
+        evals = st.get("func_evals", 0)
+        opt.param_groups[0].update(max_iter=want, max_eval=2 * want)
+        opt.step(closure)
+        done, it = st["n_iter"] - it, st["n_iter"]
+        # fewer iterations than asked with evaluations to spare: L-BFGS stopped on a zero
+        # step (the line search found no lower loss)
+        stalled = done < want and st["func_evals"] - evals < 2 * want
+        g = grad_max()
+    stop = "tolerance" if g <= tol else "stalled" if stalled else "max_iter"
+    W = (V @ (S * U)).detach()
+    return W, (r * v).detach(), {"iterations": it, "max_abs_grad": g, "converged": g <= tol, "stop": stop}
 
 
 @torch.no_grad()
-def evaluate_probe_detailed(model, X, y, batch_size, task_type, device,
-                             class_names=None, train_y=None, val_y=None,
-                             min_positive_samples=5):
-    """Evaluate probe and return detailed metrics.
+def _linear_scores(X, W, b, mean, std, chunk=1 << 17):
+    """float32 logits of a linear probe on standardized X, computed in W's precision."""
+    out = torch.empty((X.shape[0], W.shape[1]), device=X.device)
+    m, sd = mean.to(W.dtype), std.to(W.dtype)
+    for i in range(0, X.shape[0], chunk):
+        out[i:i + chunk] = ((X[i:i + chunk].to(W.dtype) - m) / sd) @ W + b
+    return out
 
-    Args:
-        model: The probe model.
-        X, y: Evaluation data (test or val).
-        batch_size: Batch size for inference.
-        task_type: "multi_label" or "multi_class".
-        device: Torch device.
-        class_names: Optional list of class name strings.
-        train_y: Training labels (numpy) for computing prevalence.
-        val_y: Validation labels (numpy) for computing prevalence.
-        min_positive_samples: Minimum number of positive samples required
-            in the evaluation set for a class to be considered "valid"
-            for metric reporting. Classes below this threshold get
-            metrics set to 0.0 and are flagged as "insufficient_data".
 
-    Returns:
-        metrics dict with macro_auroc, macro_auprc, per_class, and
-        per_class_prevalence keys.
+def _l2_path(X, Y, lams, max_iter, tol):
+    """Standardization of X (the mean/std the saved probe applies) and one float64 fit per
+    lambda, from the largest down, each warm-started from the previous one. The CV folds
+    and the refit run this same path, so the refit is the estimator that CV scored."""
+    mean, std = _mean_std(X)
+    Xv, V, evals = _l2_basis((X.double() - mean.double()) / std.double())
+    fits, W, b = {}, None, None
+    for lam in sorted(lams, reverse=True):
+        W, b, info = fit_l2_logreg(Xv, V, evals, Y, lam, W, b, max_iter=max_iter, tol=tol)
+        fits[lam] = (W, b, info)
+    return mean, std, fits
+
+
+def _select_lambda(cv, lams):
+    """Lambda (of the candidates lams) with the best CV macro AUPRC; ties go to the
+    larger lambda."""
+    return max(lams, key=lambda lam: (cv[str(lam)]["macro_auprc"], lam))
+
+
+def _patient_folds(patient, k, seed):
+    """Fold index (0..k-1) of every row: whole patients per fold, patients dealt
+    round-robin in a seeded random order."""
+    up = torch.unique(patient)
+    order = up[torch.randperm(len(up), generator=torch.Generator().manual_seed(seed)).to(up.device)]
+    fold_of = torch.full((int(up.max()) + 1,), -1, dtype=torch.long, device=patient.device)
+    fold_of[order.long()] = torch.arange(len(up), device=patient.device) % k
+    return fold_of[patient.long()]
+
+
+def run_dense_probe_l2cv(data, task, probe_type, class_names, config):
+    """L2 logistic-regression probe: lambda by patient-grouped k-fold CV over
+    train + val, refit on train + val, test evaluated once."""
+    if probe_type != "cls":
+        raise ValueError("method l2_cv is for CLS probes (pooled out-of-fold scores of "
+                         "every lambda are kept in GPU memory)")
+    pcfg = config["probe"]
+    tcfg = pcfg[probe_type]
+    lams = sorted(float(lam) for lam in tcfg["lambdas"])
+    k, fold_seed = int(tcfg.get("folds", 5)), int(tcfg.get("fold_seed", 0))
+    max_iter, tol = int(tcfg.get("max_iter", 1000)), float(tcfg.get("grad_tol", 1e-8))
+    min_pos = pcfg.get("min_positive_samples", 5)
+    rule = _class_rule(pcfg)
+    tr, va, te = data["train"], data["val"], data["test"]
+    X = torch.cat([tr["X"][probe_type], va["X"][probe_type]])
+    Y = torch.cat([tr[task][probe_type]["target"], va[task][probe_type]["target"]])
+    Yb = Y > 0
+    pat = torch.cat([tr["patient"][probe_type], va["patient"][probe_type]]).long()
+    t0 = time.time()
+
+    fold = _patient_folds(pat, k, fold_seed)
+    oof = {lam: torch.empty(Y.shape, dtype=torch.float32, device=X.device) for lam in lams}
+    cv_fits = {str(lam): [] for lam in lams}   # convergence of every fit: per lambda, per fold
+    for f in range(k):
+        trn, hold = fold != f, fold == f
+        tf = time.time()
+        mean, std, fits = _l2_path(X[trn], Y[trn], lams, max_iter, tol)
+        for lam, (W, b, info) in fits.items():
+            oof[lam][hold] = _linear_scores(X[hold], W, b, mean, std)
+            cv_fits[str(lam)].append(info)
+        print(f"    fold {f + 1}/{k}: {sum(i['iterations'] for _, _, i in fits.values())} iterations over "
+              f"{len(fits)} lambdas, {sum(i['converged'] for _, _, i in fits.values())} converged "
+              f"({time.time() - tf:.0f} s)", flush=True)
+        del fits
+    valid = _class_validity(Yb, pat, pcfg)
+    cv = {}
+    for lam in lams:
+        m = macro_metrics(oof[lam], Yb, min_pos, class_names, valid=valid, rule=rule)
+        conv = sum(i["converged"] for i in cv_fits[str(lam)])
+        cv[str(lam)] = {"macro_auprc": m["macro_auprc"], "macro_auroc": m["macro_auroc"],
+                        "n_valid_classes": m["n_valid_classes"], "folds_converged": conv}
+        print(f"    lambda={lam:g}: CV macro AUPRC {m['macro_auprc']:.4f} AUROC {m['macro_auroc']:.4f} "
+              f"({conv}/{k} fits converged, max iterations "
+              f"{max(i['iterations'] for i in cv_fits[str(lam)])})", flush=True)
+    del oof
+    # Only lambdas whose k CV fits all converged are candidates: a fit stopped early acts
+    # like a more regularized model and could win the CV for the wrong reason.
+    excluded = {str(lam): [f"fold {f}: {i['stop']}, max |gradient| {i['max_abs_grad']:.1e} after "
+                           f"{i['iterations']} iterations" for f, i in enumerate(cv_fits[str(lam)])
+                           if not i["converged"]]
+                for lam in lams if not all(i["converged"] for i in cv_fits[str(lam)])}
+    eligible = [lam for lam in lams if str(lam) not in excluded]
+    if excluded:
+        print(f"    excluded from the selection (a CV fit above max |gradient| {tol:g}): "
+              + "; ".join(f"lambda {lam}: {', '.join(v)}" for lam, v in excluded.items()), flush=True)
+    if not eligible:
+        raise RuntimeError(f"{task} {probe_type}: no lambda has all {k} CV fits converged")
+    best_lam = _select_lambda(cv, eligible)
+
+    # Refit on train + val along the CV path (largest lambda down to the selected); test once.
+    mean, std, fits = _l2_path(X, Y, [lam for lam in lams if lam >= best_lam], max_iter, tol)
+    W, b, info = fits[best_lam]
+    if not info["converged"]:
+        raise RuntimeError(f"{task} {probe_type}: the refit at the selected lambda {best_lam:g} stopped at "
+                           f"max |gradient| {info['max_abs_grad']:.1e} > {tol:g} ({info['stop']}, "
+                           f"{info['iterations']} iterations)")
+    probe = StandardizedLinearProbe(X.shape[1], Y.shape[1], mean, std)
+    with torch.no_grad():
+        probe.linear.weight.copy_(W.t().cpu())
+        probe.linear.bias.copy_(b.cpu())
+    state = {kk: v.detach().cpu() for kk, v in probe.state_dict().items()}
+    tb, tp = te[task][probe_type]["bin"], te["patient"][probe_type].long()
+    test = macro_metrics(_linear_scores(te["X"][probe_type], W, b, mean, std), tb, min_pos, class_names,
+                         Yb.sum(0).cpu().numpy(), int(Yb.shape[0]),
+                         valid=_class_validity(tb, tp, pcfg), rule=rule)
+    return state, {
+        "protocol": config["protocol"], "task": task, "probe_type": probe_type, "method": "l2_cv",
+        "best_lambda": best_lam, "lambda_interior": best_lam not in (eligible[0], eligible[-1]),
+        "cv": cv, "cv_class_rule": rule, "cv_n_valid_classes": int(valid.sum()),
+        "valid_classes": {"cv": [c for c, ok in zip(class_names, valid.tolist()) if ok],
+                          "test": _valid_names(test, class_names)},
+        "refit": {"rows": int(X.shape[0]), **info},
+        "convergence": {"solver": "preconditioned float64 L-BFGS", "grad_tol": tol, "max_iter": max_iter,
+                        "converged_at_selected_lambda": info["converged"] and all(
+                            i["converged"] for i in cv_fits[str(best_lam)]),
+                        "excluded_lambdas": excluded,
+                        "refit": info, "cv_at_selected_lambda": cv_fits[str(best_lam)],
+                        "refit_path": {str(lam): fits[lam][2] for lam in sorted(fits, reverse=True)},
+                        "cv_fits": cv_fits},
+        "test_metrics": test,
+        "n_train": int(X.shape[0]), "n_test": int(te["X"][probe_type].shape[0]),
+        "n_volumes": {s: len(data[s]["vols"]) for s in ("train", "val", "test")},
+        "settings": {"method": "L2 logistic regression, preconditioned float64 full-batch L-BFGS (strong Wolfe), "
+                     f"to max |gradient| <= {tol:g}; lambda path from the largest, warm-started",
+                     "lambdas": lams, "selection": f"patient-grouped {k}-fold CV on train+val, "
+                     "macro AUPRC of pooled out-of-fold scores, among the lambdas whose CV fits all "
+                     "converged (ties: larger lambda); interior: among those lambdas",
+                     "folds": k, "fold_seed": fold_seed,
+                     "refit": "train+val, same lambda path down to the selected lambda",
+                     "max_iter": max_iter, "grad_tol": tol,
+                     "standardization": "per-dimension mean/std of the fitted rows",
+                     "train_target": config["tasks"][task]["train_target"],
+                     "eval_positive": "coverage > 0", "class_rule": rule, "grid": data["grid"]},
+        "seconds": round(time.time() - t0, 1),
+    }
+
+
+def _dense_paths(config, out_root):
+    p = config["paths"]
+    gt_root = os.path.join(out_root, p["groundtruth"])
+    return {"gt_root": gt_root,
+            "emb_root": os.path.join(out_root, p["embeddings"]),
+            "method": p.get("method", "cropped_256"),
+            "probes": {t: os.path.join(out_root, p["probes"].format(task=t)) for t in config["tasks"]},
+            "table": os.path.join(out_root, p["table"])}
+
+
+def load_dense_data(gt_root, emb_dir, tasks, device, threads=2, splits_to_load=("train", "val", "test")):
+    """Features of one model and labels of every task, per split, on `device`.
+
+    Returns {split: {"X": {"cls", "patch"} fp16 tensors, "vols": [...],
+             "patient": {"cls", "patch"} int32 patient index per row,
+             task: {probe_type: {"target" fp16, "bin" bool, "pos" counts}}}}.
+    Train and val keep the training target (coverage or presence per task); val
+    and test keep binary presence (coverage > 0). Raises if a split volume of the label
+    set (patient_splits.json, restricted to volume_names.json) lacks features or labels:
+    an interrupted feature job must not shrink the splits silently. splits_to_load limits
+    the splits read (export_dense_scores.py reads the test split only).
     """
-    model.eval()
-    all_probs = []
-    n_samples = len(X)
+    from concurrent.futures import ThreadPoolExecutor
+    with open(os.path.join(gt_root, "patient_splits.json")) as f:
+        splits = json.load(f)
+    first = sorted(Path(emb_dir).glob("*.npz"))
+    if not first:
+        raise FileNotFoundError(f"No feature files in {emb_dir}")
+    with np.load(first[0]) as z:
+        n_tok, dim = z["patch"].shape[1:]
+    grid = int(round(n_tok ** 0.5))
+    if grid * grid != n_tok:
+        raise ValueError(f"{n_tok} patch tokens is not a square grid")
 
-    for i in range(0, n_samples, batch_size):
-        x_batch = X[i:i + batch_size].to(device)
-        logits = model(x_batch)
-        if task_type == "multi_label":
-            probs = torch.sigmoid(logits).cpu().numpy()
-        else:
-            probs = torch.softmax(logits, dim=-1).cpu().numpy()
-        all_probs.append(probs)
+    patient_of = lambda v: "_".join(v.split("_")[:2])          # valid_<patient>_<scan>_<recon>
+    pid = {p: i for i, p in enumerate(sorted({patient_of(v.replace(".nii.gz", ""))
+                                              for s in ("train", "val", "test") for v in splits[s]}))}
+    # The gt stage labels the volumes of volume_names.json: every split volume, unless it
+    # ran with --limit-per-split (tests). Each of those needs features and labels.
+    listed = None
+    if os.path.exists(os.path.join(gt_root, "volume_names.json")):
+        with open(os.path.join(gt_root, "volume_names.json")) as f:
+            listed = {v.replace(".nii.gz", "") for v in json.load(f)}
+    data = {}
+    for split in splits_to_load:
+        vols = [v.replace(".nii.gz", "") for v in sorted(splits[split])]
+        if listed is not None and not listed.issuperset(vols):
+            print(f"  {split}: the label set covers {sum(v in listed for v in vols)} of {len(vols)} "
+                  f"split volumes (gt stage run with --limit-per-split)")
+            vols = [v for v in vols if v in listed]
+        lacking = []
+        for v in vols:
+            need = {"features": os.path.join(emb_dir, v + ".npz"),
+                    **{f"{t} labels": os.path.join(gt_root, t, v + ".npz") for t in tasks}}
+            gone = [k for k, p in need.items() if not os.path.exists(p)]
+            if gone:
+                lacking.append(f"{v} ({', '.join(gone)})")
+        if lacking or not vols:
+            raise FileNotFoundError(
+                f"{len(lacking)} of {len(vols)} {split} volumes lack features ({emb_dir}) or labels "
+                f"({gt_root}): {', '.join(lacking[:10])}{' ...' if len(lacking) > 10 else ''}")
+        # Pass 1: labels (small), fixing the row counts.
+        gt = {}
+        for v in vols:
+            gt[v] = {}
+            for t in tasks:
+                with np.load(os.path.join(gt_root, t, v + ".npz")) as z:
+                    gt[v][t] = {k: z[k] for k in ("crop_boxes", "patch_slices",
+                                                   f"cls_g{grid}", f"patch_g{grid}")}
+        t0 = next(iter(tasks))
+        n_cls = sum(len(gt[v][t0]["crop_boxes"]) for v in vols)
+        n_patch = sum(len(gt[v][t0]["patch_slices"]) for v in vols) * n_tok
+        entry = {"vols": vols, "X": {
+            "cls": torch.empty((n_cls, dim), dtype=torch.float16, device=device),
+            "patch": torch.empty((n_patch, dim), dtype=torch.float16, device=device)}}
+        vp = np.array([pid[patient_of(v)] for v in vols], dtype=np.int32)
+        entry["patient"] = {   # patient index of every row
+            "cls": torch.from_numpy(np.repeat(vp, [len(gt[v][t0]["crop_boxes"]) for v in vols])).to(device),
+            "patch": torch.from_numpy(np.repeat(vp, [len(gt[v][t0]["patch_slices"]) * n_tok for v in vols])).to(device)}
+        for t, tcfg in tasks.items():
+            entry[t] = {}
+            for pt in ("cls", "patch"):
+                cov = np.concatenate([gt[v][t][f"{pt}_g{grid}"].reshape(-1, gt[v][t][f"cls_g{grid}"].shape[1])
+                                      for v in vols]).astype(np.float32)
+                present = cov > 0
+                e = {"pos": present.sum(0), "n": len(cov)}
+                if split in ("train", "val"):   # val too: l2_cv refits on train + val
+                    target = cov if tcfg["train_target"] == "coverage" else present
+                    e["target"] = torch.from_numpy(target.astype(np.float16)).to(device)
+                if split != "train":
+                    e["bin"] = torch.from_numpy(present).to(device)
+                entry[t][pt] = e
+                del cov, present
+        for v in vols:   # keep only what pass 2 checks
+            gt[v] = {t: {k: gt[v][t][k] for k in ("crop_boxes", "patch_slices")} for t in tasks}
 
-    probs = np.concatenate(all_probs, axis=0)
-    y_np = y.numpy()
+        # Pass 2: features, read in threads and copied into the preallocated tensors.
+        def read(v):
+            with np.load(os.path.join(emb_dir, v + ".npz")) as z:
+                return v, {k: z[k] for k in ("cls", "patch", "patch_slices", "crop_boxes")}
 
-    # Binarize soft labels for sklearn metrics (TotalSegmentator uses
-    # fractional coverage labels; BCE loss handles soft labels natively).
-    if task_type == "multi_label":
-        y_eval = (y_np > 0).astype(np.float32)
-    else:
-        y_eval = y_np
-
-    # --- Compute per-class prevalences ---
-    # Prevalence = fraction of samples where the class is present (>0 for
-    # multi_label soft labels, >0.5 for binary).
-    def _compute_prevalence(labels, num_classes):
-        """Compute per-class positive rate from a label matrix."""
-        if labels is None or len(labels) == 0:
-            return None
-        if labels.ndim == 1:
-            # Multi-class: count per class
-            counts = np.bincount(labels.astype(int), minlength=num_classes)
-            return (counts / len(labels)).tolist()
-        else:
-            # Multi-label: fraction of samples with >0 for each class
-            binary = (labels > 0).astype(np.float32)
-            return binary.mean(axis=0).tolist()
-
-    num_classes = y_eval.shape[1] if y_eval.ndim > 1 else int(y_eval.max()) + 1
-    train_prev = _compute_prevalence(train_y, num_classes)
-    val_prev = _compute_prevalence(val_y, num_classes)
-    eval_prev = _compute_prevalence(y_np, num_classes)
-
-    # --- Determine which classes have sufficient data ---
-    # A class is "valid" if it has >= min_positive_samples positive examples
-    # in the evaluation set.
-    if y_eval.ndim > 1:
-        eval_pos_counts = (y_eval > 0).sum(axis=0)
-    else:
-        eval_pos_counts = np.bincount(y_eval.astype(int), minlength=num_classes)
-    valid_classes = eval_pos_counts >= min_positive_samples
-
-    metrics = {}
-
-    if task_type == "multi_label":
-        # --- Filtered macro metrics (only valid classes) ---
-        valid_indices = np.where(valid_classes)[0]
-        if len(valid_indices) > 0:
-            y_valid = y_eval[:, valid_indices]
-            p_valid = probs[:, valid_indices]
-            try:
-                per_class_auroc = roc_auc_score(y_valid, p_valid, average=None)
-                metrics["macro_auroc"] = float(np.nanmean(per_class_auroc))
-            except ValueError:
-                metrics["macro_auroc"] = 0.0
-            try:
-                metrics["macro_auprc"] = float(average_precision_score(y_valid, p_valid, average="macro"))
-            except ValueError:
-                metrics["macro_auprc"] = 0.0
-            metrics["n_valid_classes"] = int(len(valid_indices))
-            metrics["n_total_classes"] = int(num_classes)
-            metrics["n_skipped_classes"] = int(num_classes - len(valid_indices))
-        else:
-            metrics["macro_auroc"] = 0.0
-            metrics["macro_auprc"] = 0.0
-            metrics["n_valid_classes"] = 0
-            metrics["n_total_classes"] = int(num_classes)
-            metrics["n_skipped_classes"] = int(num_classes)
-
-        # --- Also compute original (unfiltered) macro for reference ---
-        try:
-            per_class_auroc_all = roc_auc_score(y_eval, probs, average=None)
-            metrics["macro_auroc_unfiltered"] = float(np.nanmean(per_class_auroc_all))
-        except ValueError:
-            metrics["macro_auroc_unfiltered"] = 0.0
-        try:
-            metrics["macro_auprc_unfiltered"] = float(average_precision_score(y_eval, probs, average="macro"))
-        except ValueError:
-            metrics["macro_auprc_unfiltered"] = 0.0
-
-        # Per-class metrics with prevalence and validity flag
-        if class_names:
-            per_class = {}
-            for i, name in enumerate(class_names):
-                if i >= y_eval.shape[1]:
-                    break
-                y_t = y_eval[:, i]
-                y_p = probs[:, i]
-
-                entry = {
-                    "train_prevalence": train_prev[i] if train_prev else None,
-                    "val_prevalence": val_prev[i] if val_prev else None,
-                    "eval_prevalence": eval_prev[i] if eval_prev else None,
-                    "eval_positive_count": int(eval_pos_counts[i]),
-                    "sufficient_data": bool(valid_classes[i]),
-                }
-
-                if not valid_classes[i]:
-                    entry["auroc"] = 0.0
-                    entry["auprc"] = 0.0
-                    entry["skipped_reason"] = (
-                        f"Only {int(eval_pos_counts[i])} positive samples "
-                        f"(need >= {min_positive_samples})"
-                    )
-                elif len(np.unique(y_t)) < 2:
-                    entry["auroc"] = 0.0
-                    entry["auprc"] = 0.0
-                else:
-                    entry["auroc"] = float(roc_auc_score(y_t, y_p))
-                    entry["auprc"] = float(average_precision_score(y_t, y_p))
-
-                per_class[name] = entry
-            metrics["per_class"] = per_class
-    else:
-        preds = probs.argmax(axis=1)
-        metrics["accuracy"] = float(accuracy_score(y_np, preds))
-
-        # Per-class accuracy with prevalence
-        if class_names:
-            per_class = {}
-            for i, name in enumerate(class_names):
-                if i >= probs.shape[1]:
-                    break
-                mask = y_np == i
-                entry = {
-                    "train_prevalence": train_prev[i] if train_prev else None,
-                    "val_prevalence": val_prev[i] if val_prev else None,
-                    "eval_prevalence": eval_prev[i] if eval_prev else None,
-                    "eval_count": int(mask.sum()),
-                    "sufficient_data": bool(valid_classes[i]),
-                }
-                if mask.sum() > 0:
-                    entry["accuracy"] = float((preds[mask] == i).mean())
-                else:
-                    entry["accuracy"] = 0.0
-                per_class[name] = entry
-            metrics["per_class"] = per_class
-
-    model.train()
-    return metrics
+        ic = ip = 0
+        with ThreadPoolExecutor(threads) as pool:
+            for v, f in tqdm(pool.map(read, vols), total=len(vols), desc=f"Loading {split} features"):
+                for t in tasks:
+                    if not (np.array_equal(f["crop_boxes"], gt[v][t]["crop_boxes"])
+                            and np.array_equal(f["patch_slices"], gt[v][t]["patch_slices"])):
+                        raise ValueError(f"{v}: crop boxes or patch slices of the features differ "
+                                         f"from the {t} labels; labels would not line up with tokens")
+                cls = torch.from_numpy(f["cls"])
+                patch = torch.from_numpy(f["patch"].reshape(-1, dim))
+                entry["X"]["cls"][ic:ic + len(cls)] = cls.to(device, torch.float16)
+                entry["X"]["patch"][ip:ip + len(patch)] = patch.to(device, torch.float16)
+                ic += len(cls)
+                ip += len(patch)
+        assert ic == n_cls and ip == n_patch, (split, ic, n_cls, ip, n_patch)
+        data[split] = entry
+        print(f"  {split}: {len(vols)} volumes, {n_cls} slices, {n_patch} patch tokens")
+    data["grid"] = grid
+    return data
 
 
-# ---------------------------------------------------------------------------
-# Grid Search
-# ---------------------------------------------------------------------------
+def run_dense_probe(data, task, probe_type, class_names, config, seed):
+    """LR sweep, selection on val, test evaluation and plateau check for one probe."""
+    pcfg = config["probe"]
+    tcfg = pcfg[probe_type]
+    min_pos = pcfg.get("min_positive_samples", 5)
+    rule = _class_rule(pcfg)
+    lrs = [float(lr) for lr in pcfg["learning_rates"]]
+    tr, va, te = data["train"], data["val"], data["test"]
+    X, Y = tr["X"][probe_type], tr[task][probe_type]["target"]
+    Xv, Yv = va["X"][probe_type], va[task][probe_type]["bin"]
+    valid_v = _class_validity(Yv, va["patient"][probe_type], pcfg)
+    mean, std = _mean_std(X)
+    t0 = time.time()
 
-def run_grid_search(model_key, probe_type, config, device):
-    """
-    Run grid search over learning rates for a single (model, probe_type).
+    lr_results, best = {}, None
+    for lr in lrs:
+        val, state, epoch, curve = train_probe_v4(X, Y, Xv, Yv, valid_v, mean, std, lr,
+                                                  tcfg["epochs"], tcfg["batch_size"], seed)
+        lr_results[str(lr)] = {"val_metric": val, "best_epoch": epoch, "val_curve": curve}
+        print(f"    lr={lr:g}: val macro AUPRC {val:.4f} (epoch {epoch}/{tcfg['epochs']})", flush=True)
+        if best is None or val > best[0]:
+            best = (val, state, epoch, lr)
+    best_val, best_state, best_epoch, best_lr = best
 
-    Uses patient-level train/val/test split. Grid search selects best LR
-    on validation set, then evaluates on test set for final reporting.
+    def evaluate(state):
+        model = StandardizedLinearProbe(X.shape[1], Y.shape[1], mean, std).to(X.device)
+        model.load_state_dict(state)
+        train_pos, n_train = tr[task][probe_type]["pos"], tr[task][probe_type]["n"]
+        return {split: macro_metrics(_logits(model, d["X"][probe_type]), d[task][probe_type]["bin"],
+                                     min_pos, class_names, train_pos, n_train,
+                                     valid=_class_validity(d[task][probe_type]["bin"], d["patient"][probe_type], pcfg),
+                                     rule=rule)
+                for split, d in (("val", va), ("test", te))}
 
-    Returns:
-        results dict with best_lr, best_val_metric, test_metrics, etc.
-    """
-    exp_cfg = config["experiment"]
-    emb_cfg = config["embeddings"]
-    gt_cfg = config["groundtruth"]
-    task = config["task"]
-    task_type = config["task_type"]
-    num_classes = config["num_classes"]
-
-    embedding_dir = os.path.join(emb_cfg["root"], model_key, emb_cfg["method"])
-    gt_dir = os.path.join(gt_cfg["root"], gt_cfg["task"])
-    split_file = os.path.join(gt_cfg["root"], gt_cfg.get("split_file", "patient_splits.json"))
-
-    if not os.path.exists(split_file):
-        raise FileNotFoundError(
-            f"Patient split file not found: {split_file}. "
-            f"Run extract_model_comparison_groundtruth.py first."
-        )
-
-    print(f"\n{'=' * 60}")
-    print(f"Model: {model_key} | Probe: {probe_type} | Task: {task}")
-    print(f"{'=' * 60}")
-
-    # Load data with patient-level splits
-    train_X, train_y, val_X, val_y, test_X, test_y = load_embeddings_and_labels(
-        embedding_dir, gt_dir, task, model_key, probe_type,
-        split_file_path=split_file,
-        seed=exp_cfg["seed"]
-    )
-
-    # Grid search over LRs using validation set
-    best_lr = None
-    best_val_metric = -1.0
-    best_state_dict = None
-    lr_results = {}
-
-    for lr in exp_cfg["learning_rates"]:
-        print(f"\n  LR={lr}...")
-
-        if probe_type == "cls":
-            model = CLSLinearProbe(exp_cfg["input_dim"], num_classes, task_type)
-        else:
-            model = PatchLinearProbe(exp_cfg["input_dim"], num_classes, task_type)
-
-        val_metric, state_dict = train_probe(
-            model, train_X, train_y, val_X, val_y,
-            lr=lr,
-            total_steps=exp_cfg["total_steps"],
-            eval_freq=exp_cfg["eval_freq"],
-            batch_size=exp_cfg["batch_size"],
-            task_type=task_type,
-            device=device,
-        )
-
-        lr_results[str(lr)] = {"val_metric": float(val_metric)}
-        print(f"    Val metric: {val_metric:.4f}")
-
-        if val_metric > best_val_metric:
-            best_val_metric = val_metric
-            best_lr = lr
-            best_state_dict = state_dict
-
-    # Save best model
-    save_dir = os.path.join(exp_cfg["save_root"], model_key, probe_type)
-    os.makedirs(save_dir, exist_ok=True)
-
-    best_model_path = os.path.join(save_dir, "best_model.pth")
-    torch.save(best_state_dict, best_model_path)
-
-    # Evaluate best model on validation set with detailed metrics
-    if probe_type == "cls":
-        best_model = CLSLinearProbe(exp_cfg["input_dim"], num_classes, task_type)
-    else:
-        best_model = PatchLinearProbe(exp_cfg["input_dim"], num_classes, task_type)
-    best_model.load_state_dict(best_state_dict)
-    best_model = best_model.to(device)
-
-    val_X_t = torch.from_numpy(val_X).float()
-    if task_type == "multi_label":
-        val_y_t = torch.from_numpy(val_y).float()
-    else:
-        val_y_t = torch.from_numpy(val_y).long()
-
-    # Resolve class names: rex_classes for ReX, ts_classes for TotalSegmentator
-    class_names = config.get("rex_classes", None) or config.get("ts_classes", None)
-    min_pos = exp_cfg.get("min_positive_samples", 5)
-    val_detailed = evaluate_probe_detailed(
-        best_model, val_X_t, val_y_t,
-        batch_size=exp_cfg["batch_size"],
-        task_type=task_type,
-        device=device,
-        class_names=class_names,
-        train_y=train_y,
-        val_y=val_y,
-        min_positive_samples=min_pos,
-    )
-
-    # --- Evaluate on test set ---
-    test_metrics = {}
-    if len(test_X) > 0:
-        test_X_t = torch.from_numpy(test_X).float()
-        if task_type == "multi_label":
-            test_y_t = torch.from_numpy(test_y).float()
-        else:
-            test_y_t = torch.from_numpy(test_y).long()
-
-        test_metrics = evaluate_probe_detailed(
-            best_model, test_X_t, test_y_t,
-            batch_size=exp_cfg["batch_size"],
-            task_type=task_type,
-            device=device,
-            class_names=class_names,
-            train_y=train_y,
-            val_y=val_y,
-            min_positive_samples=min_pos,
-        )
-        print(f"  Test metrics: { {k: v for k, v in test_metrics.items() if k != 'per_class'} }")
-
-    results = {
-        "model": model_key,
-        "probe_type": probe_type,
-        "task": task,
-        "best_lr": best_lr,
-        "best_val_metric": float(best_val_metric),
+    metrics = evaluate(best_state)
+    factor = pcfg.get("plateau_check_factor", 2)
+    p_val, p_state, p_epoch, p_curve = train_probe_v4(X, Y, Xv, Yv, valid_v, mean, std, best_lr,
+                                                      factor * tcfg["epochs"], tcfg["batch_size"], seed)
+    p_test = evaluate(p_state)["test"]
+    return best_state, {
+        "protocol": config["protocol"],
+        "task": task, "probe_type": probe_type, "method": "sgd",
+        "valid_classes": {split: _valid_names(m, class_names) for split, m in metrics.items()},
+        "best_lr": best_lr, "best_epoch": best_epoch, "best_val_metric": best_val,
+        "lr_interior": best_lr not in (min(lrs), max(lrs)),
         "lr_results": lr_results,
-        "val_detailed_metrics": val_detailed,
-        "test_metrics": test_metrics,
-        "n_train": int(len(train_X)),
-        "n_val": int(len(val_X)),
-        "n_test": int(len(test_X)),
+        "plateau_check": {"epochs": factor * tcfg["epochs"], "val_metric": p_val, "best_epoch": p_epoch,
+                          "delta_val": p_val - best_val, "val_curve": p_curve,
+                          "test_macro_auprc": p_test["macro_auprc"], "test_macro_auroc": p_test["macro_auroc"]},
+        "val_detailed_metrics": metrics["val"],
+        "test_metrics": metrics["test"],
+        "n_train": int(X.shape[0]), "n_val": int(Xv.shape[0]), "n_test": int(te["X"][probe_type].shape[0]),
+        "n_volumes": {s: len(data[s]["vols"]) for s in ("train", "val", "test")},
+        "settings": {"optimizer": "AdamW", "weight_decay": 0.0, "epochs": tcfg["epochs"],
+                     "batch_size": tcfg["batch_size"], "schedule": "1-epoch linear warmup, cosine decay",
+                     "standardization": "train-split per-dimension mean/std",
+                     "train_target": config["tasks"][task]["train_target"],
+                     "eval_positive": "coverage > 0", "class_rule": rule,
+                     "learning_rates": lrs, "grid": data["grid"], "seed": seed},
+        "seconds": round(time.time() - t0, 1),
     }
 
-    # Save results JSON
-    results_path = os.path.join(save_dir, "best_metrics.json")
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2, default=str)
 
-    print(f"\n  Best LR: {best_lr}, Best val metric: {best_val_metric:.4f}")
-    print(f"  Saved to: {save_dir}")
-
-    return results
+def _valid_names(metrics, class_names):
+    """Names of the classes a macro_metrics result evaluated, in class order."""
+    return [c for c in class_names if metrics["per_class"][c].get("sufficient_data")]
 
 
-# ---------------------------------------------------------------------------
-# Consolidated Results Export
-# ---------------------------------------------------------------------------
-
-def save_consolidated_results(all_results, config):
-    """
-    Save a flat, human-readable JSON with per-class and macro results
-    for all (model, probe_type) combinations. This is the primary output
-    file for downstream analysis and paper tables.
-
-    Now includes per-class prevalence (train/val/test) and flags for
-    classes with insufficient data.
-    """
-    exp_cfg = config["experiment"]
-    task = config["task"]
-    task_type = config["task_type"]
-    # Resolve class names: rex_classes for ReX, ts_classes for TotalSegmentator
-    class_names = config.get("rex_classes", None) or config.get("ts_classes", None)
-    min_pos = exp_cfg.get("min_positive_samples", 5)
-
-    save_root = exp_cfg["save_root"]
-    os.makedirs(save_root, exist_ok=True)
-
-    # Build a flat list of result entries
-    entries = []
-    for r in all_results:
-        model_key = r["model"]
-        probe_type = r["probe_type"]
-
-        # Extract test metrics (preferred) or val metrics
-        test_m = r.get("test_metrics", {})
-        val_m = r.get("val_detailed_metrics", {})
-
-        entry = {
-            "model": model_key,
-            "probe_type": probe_type,
-            "task": task,
-            "task_type": task_type,
-            "best_lr": r["best_lr"],
-            "best_val_metric": r["best_val_metric"],
-            "n_train": r.get("n_train", 0),
-            "n_val": r.get("n_val", 0),
-            "n_test": r.get("n_test", 0),
-            "min_positive_samples": min_pos,
-        }
-
-        if task_type == "multi_label":
-            entry["test_macro_auroc"] = test_m.get("macro_auroc", None)
-            entry["test_macro_auprc"] = test_m.get("macro_auprc", None)
-            entry["test_macro_auroc_unfiltered"] = test_m.get("macro_auroc_unfiltered", None)
-            entry["test_macro_auprc_unfiltered"] = test_m.get("macro_auprc_unfiltered", None)
-            entry["test_n_valid_classes"] = test_m.get("n_valid_classes", None)
-            entry["test_n_total_classes"] = test_m.get("n_total_classes", None)
-            entry["test_n_skipped_classes"] = test_m.get("n_skipped_classes", None)
-            entry["val_macro_auroc"] = val_m.get("macro_auroc", None)
-            entry["val_macro_auprc"] = val_m.get("macro_auprc", None)
-            entry["val_macro_auroc_unfiltered"] = val_m.get("macro_auroc_unfiltered", None)
-            entry["val_macro_auprc_unfiltered"] = val_m.get("macro_auprc_unfiltered", None)
-            entry["val_n_valid_classes"] = val_m.get("n_valid_classes", None)
-            entry["val_n_total_classes"] = val_m.get("n_total_classes", None)
-            entry["val_n_skipped_classes"] = val_m.get("n_skipped_classes", None)
-
-            # Per-class metrics with prevalence (test preferred, fall back to val)
-            test_per_class = test_m.get("per_class", {})
-            val_per_class = val_m.get("per_class", {})
-            per_class = {}
-            if class_names:
-                for cls_name in class_names:
-                    tc = test_per_class.get(cls_name, {})
-                    vc = val_per_class.get(cls_name, {})
-                    # Use test if available, else val
-                    source = tc if tc else vc
-                    per_class[cls_name] = {
-                        "test_auroc": tc.get("auroc", None),
-                        "test_auprc": tc.get("auprc", None),
-                        "val_auroc": vc.get("auroc", None),
-                        "val_auprc": vc.get("auprc", None),
-                        "train_prevalence": source.get("train_prevalence", None),
-                        "val_prevalence": source.get("val_prevalence", None),
-                        "test_prevalence": source.get("eval_prevalence", None),
-                        "test_positive_count": source.get("eval_positive_count", None),
-                        "sufficient_data": source.get("sufficient_data", None),
-                        "skipped_reason": source.get("skipped_reason", None),
-                    }
-            else:
-                # Fallback: use whatever keys are in per_class
-                source = test_per_class if test_per_class else val_per_class
-                for cls_name, metrics in source.items():
-                    tc = test_per_class.get(cls_name, {})
-                    vc = val_per_class.get(cls_name, {})
-                    per_class[cls_name] = {
-                        "test_auroc": tc.get("auroc", None),
-                        "test_auprc": tc.get("auprc", None),
-                        "val_auroc": vc.get("auroc", None),
-                        "val_auprc": vc.get("auprc", None),
-                        "train_prevalence": metrics.get("train_prevalence", None),
-                        "val_prevalence": metrics.get("val_prevalence", None),
-                        "test_prevalence": metrics.get("eval_prevalence", None),
-                        "test_positive_count": metrics.get("eval_positive_count", None),
-                        "sufficient_data": metrics.get("sufficient_data", None),
-                        "skipped_reason": metrics.get("skipped_reason", None),
-                    }
-            entry["per_class"] = per_class
-        else:
-            entry["test_accuracy"] = test_m.get("accuracy", None)
-            entry["val_accuracy"] = val_m.get("accuracy", None)
-
-        entries.append(entry)
-
-    # Save consolidated JSON
-    consolidated = {
-        "task": task,
-        "task_type": task_type,
-        "num_classes": config.get("num_classes", None),
-        "embedding_method": config["embeddings"]["method"],
-        "min_positive_samples": min_pos,
-        "results": entries,
-    }
-
-    output_path = os.path.join(save_root, "consolidated_results.json")
-    with open(output_path, "w") as f:
-        json.dump(consolidated, f, indent=2, default=str)
-    print(f"\n✅ Consolidated results saved to: {output_path}")
+def _valid_class_sets(r):
+    """Evaluated classes per split of one best_metrics.json (older results: from the
+    per-class entries)."""
+    if "valid_classes" in r:
+        return {split: set(v) for split, v in r["valid_classes"].items()}
+    out = {"test": {c for c, e in r["test_metrics"]["per_class"].items() if e.get("sufficient_data")}}
+    if "val_detailed_metrics" in r:
+        out["val"] = {c for c, e in r["val_detailed_metrics"]["per_class"].items() if e.get("sufficient_data")}
+    return out
 
 
-# ---------------------------------------------------------------------------
-# Visualization
-# ---------------------------------------------------------------------------
-
-def generate_visualizations(all_results, config):
-    """Generate summary plots from all results."""
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        import matplotlib.ticker as mticker
-    except ImportError:
-        print("\n⚠️  matplotlib not installed. Skipping plots.")
-        return
-
-    exp_cfg = config["experiment"]
-    save_root = exp_cfg["save_root"]
-    figures_dir = os.path.join(save_root, "figures")
-    os.makedirs(figures_dir, exist_ok=True)
-
-    task = config["task"]
-    task_type = config["task_type"]
-    metric_name = "AUPRC" if task_type == "multi_label" else "Accuracy"
-
-    # Collect data — prefer test metrics, fall back to val metrics
-    def _get_primary_metric(r):
-        """Get the primary metric from test set if available, else val."""
-        test_m = r.get("test_metrics", {})
-        if test_m:
-            if task_type == "multi_label":
-                return test_m.get("macro_auprc", r["best_val_metric"])
-            else:
-                return test_m.get("accuracy", r["best_val_metric"])
-        return r["best_val_metric"]
-
-    # Build per-model metrics dict (handles missing probe types gracefully)
-    model_metrics = {}
-    for r in all_results:
-        m = r["model"]
-        if m not in model_metrics:
-            model_metrics[m] = {"cls": None, "patch": None}
-        model_metrics[m][r["probe_type"]] = _get_primary_metric(r)
-
-    unique_models = list(model_metrics.keys())
-    cls_metrics = [model_metrics[m]["cls"] or 0.0 for m in unique_models]
-    patch_metrics = [model_metrics[m]["patch"] or 0.0 for m in unique_models]
-
-    # --- Plot 1: Grouped bar chart comparing models ---
-    fig, ax = plt.subplots(figsize=(10, 6))
-    x = np.arange(len(unique_models))
-    width = 0.35
-
-    bars1 = ax.bar(x - width/2, cls_metrics, width, label="CLS Probe",
-                   color="#2196F3", edgecolor="white")
-    bars2 = ax.bar(x + width/2, patch_metrics, width, label="Patch Probe",
-                   color="#FF9800", edgecolor="white")
-
-    for bar, val in zip(bars1, cls_metrics):
-        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
-                f"{val:.4f}", ha="center", va="bottom", fontsize=9)
-    for bar, val in zip(bars2, patch_metrics):
-        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
-                f"{val:.4f}", ha="center", va="bottom", fontsize=9)
-
-    ax.set_xticks(x)
-    ax.set_xticklabels([m.replace("_", "-").upper() for m in unique_models], fontsize=11)
-    ax.set_ylabel(f"Test {metric_name}")
-    ax.set_title(f"Model Comparison Study: {task.upper()} — Test {metric_name} by Model and Probe Type")
-    ax.legend(fontsize=10)
-    all_metrics = [v for v in cls_metrics + patch_metrics if v is not None]
-    if all_metrics:
-        ax.set_ylim(0, max(all_metrics) * 1.15 + 0.05)
-    ax.grid(axis="y", alpha=0.3)
-    plt.tight_layout()
-
-    path = os.path.join(figures_dir,f"{task}_comparison_bars.png")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    print(f"  ✅ Saved: {path}")
-
-    # --- Plot 2: Grid search heatmaps ---
-    lrs = [str(lr) for lr in exp_cfg["learning_rates"]]
-    probe_types = ["cls", "patch"]
-
-    for probe_type in probe_types:
-        matrix = []
-        for r in all_results:
-            if r["probe_type"] == probe_type:
-                row = []
-                for lr in lrs:
-                    row.append(r["lr_results"].get(lr, {}).get("val_metric", 0.0))
-                matrix.append(row)
-
-        if not matrix:
+def _check_columns(results, cols):
+    """Per column, the models must agree on volumes per split and test rows (patch: test
+    patch slices, as token grids differ). Returns (problems, notes): problems make
+    consolidation fail; notes list the evaluated classes that differ between models in
+    any split (each view, 256 or DINOv2's 252, has its own labels, so a rare class can
+    cross the class-rule line in one of them)."""
+    problems, notes = [], []
+    for col in cols:
+        rs = {m: r for (m, c), r in results.items() if c == col}
+        if len(rs) < 2:
             continue
 
-        matrix = np.array(matrix)
-        model_labels = [r["model"] for r in all_results if r["probe_type"] == probe_type]
+        def shape(r):
+            g = r["settings"]["grid"]
+            return r["n_volumes"], (r["n_test"] // (g * g) if col.endswith("_patch") else r["n_test"])
 
-        fig, ax = plt.subplots(figsize=(max(6, len(lrs) * 1.2),
-                                        max(3, len(model_labels) * 0.8)))
-        im = ax.imshow(matrix, aspect="auto", cmap="YlOrRd", vmin=0.0)
+        ref_m = next(iter(rs))
+        unit = "test patch slices" if col.endswith("_patch") else "test rows"
+        for m, r in rs.items():
+            if shape(r) != shape(rs[ref_m]):
+                problems.append(f"{col}: {m} has volumes {shape(r)[0]} and {shape(r)[1]} {unit}; "
+                                f"{ref_m} has {shape(rs[ref_m])[0]} and {shape(rs[ref_m])[1]}")
+        sets = {m: _valid_class_sets(r) for m, r in rs.items()}
+        for split in sorted(set().union(*[set(v) for v in sets.values()])):
+            ref = sets[ref_m].get(split)
+            for m, v in sets.items():
+                if v.get(split) != ref:
+                    a, b = v.get(split) or set(), ref or set()
+                    notes.append(f"{col} {split} classes: {m} vs {ref_m}: only {m}: {sorted(a - b)}; "
+                                 f"only {ref_m}: {sorted(b - a)}")
+    return problems, notes
 
-        ax.set_xticks(range(len(lrs)))
-        ax.set_xticklabels(lrs, fontsize=9)
-        ax.set_yticks(range(len(model_labels)))
-        ax.set_yticklabels([m.replace("_", "-").upper() for m in model_labels], fontsize=9)
-        ax.set_xlabel("Learning Rate")
-        ax.set_ylabel("Model")
 
-        for i in range(len(model_labels)):
-            for j in range(len(lrs)):
-                val = matrix[i, j]
-                if val > 0:
-                    text_color = "white" if val < 0.5 else "black"
-                    ax.text(j, i, f"{val:.4f}", ha="center", va="center",
-                            fontsize=8, color=text_color, fontweight="bold")
+def _common_class_macros(results, rows, col):
+    """Column col: each model's test macro AUROC/AUPRC over the classes every model of the
+    column evaluates (own-class macros kept as auroc_own/auprc_own, dropped classes
+    listed). Returns (problems, {models, n_classes, classes} of the column) or ([], None)
+    for a column without results."""
+    rs = {row["model"]: results[row["model"], col] for row in rows if (row["model"], col) in results}
+    if not rs:
+        return [], None
+    common = set.intersection(*[_valid_class_sets(r)["test"] for r in rs.values()])
+    order = next(iter(rs.values()))["test_metrics"]["per_class"]
+    info = {"models": list(rs), "n_classes": len(common), "classes": [c for c in order if c in common]}
+    if len(rs) < 2:
+        return [], info
+    if not common:
+        return [f"{col}: no test class is evaluated for every model"], info
+    for row in rows:
+        if (row["model"], col) not in results:
+            continue
+        r, cell = results[row["model"], col], row[col]
+        pc = r["test_metrics"]["per_class"]
+        keep = [c for c in pc if c in common]
+        cell.update(auroc_own=cell["auroc"], auprc_own=cell["auprc"], n_valid_classes_own=cell["n_valid_classes"],
+                    auroc=float(np.mean([pc[c]["auroc"] for c in keep])),
+                    auprc=float(np.mean([pc[c]["auprc"] for c in keep])), n_valid_classes=len(keep),
+                    classes_dropped=[c for c in pc if c in _valid_class_sets(r)["test"] - common])
+    return [], info
 
-        cbar = fig.colorbar(im, ax=ax, shrink=0.8)
-        cbar.set_label(f"Val {metric_name}")
-        ax.set_title(f"Grid Search — {probe_type.upper()} Probe ({task.upper()})")
-        plt.tight_layout()
 
-        path = os.path.join(figures_dir,f"{task}_{probe_type}_grid_search.png")
-        fig.savefig(path, dpi=150, bbox_inches="tight")
-        plt.close(fig)
-        print(f"  ✅ Saved: {path}")
+def _write_json(path, obj):
+    tmp = f"{path}.{socket.gethostname()}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, default=str)
+    os.replace(tmp, path)
+    os.chmod(path, 0o664)
 
-    # --- Plot 3: Per-class AUPRC heatmap (multi-label tasks, from test set) ---
-    # Resolve class names for both ReX and TotalSegmentator
-    plot_class_names = config.get("rex_classes", None) or config.get("ts_classes", None)
-    if task_type == "multi_label" and plot_class_names:
-        for probe_type in probe_types:
-            matrix = []
-            model_labels = []
-            # Collect prevalence info from first model's test metrics
-            prevalence_info = None
-            for r in all_results:
-                if r["probe_type"] == probe_type:
-                    model_labels.append(r["model"])
-                    # Prefer test per-class metrics, fall back to val
-                    test_m = r.get("test_metrics", {})
-                    per_class = test_m.get("per_class", {}) if test_m else {}
-                    if not per_class:
-                        per_class = r.get("val_detailed_metrics", {}).get("per_class", {})
-                    if prevalence_info is None:
-                        prevalence_info = per_class
-                    row = []
-                    for cls_name in plot_class_names:
-                        row.append(per_class.get(cls_name, {}).get("auprc", 0.0))
-                    matrix.append(row)
 
-            if not matrix:
-                continue
-
-            matrix = np.array(matrix)
-
-            # Build x-tick labels with prevalence annotation
-            x_labels = []
-            for j, cls_name in enumerate(plot_class_names):
-                if prevalence_info and cls_name in prevalence_info:
-                    prev = prevalence_info[cls_name].get("eval_prevalence", None)
-                    if prev is not None and prev > 0:
-                        x_labels.append(f"{cls_name}\n({prev:.1%})")
-                    else:
-                        x_labels.append(f"{cls_name}\n(0%)")
-                else:
-                    x_labels.append(cls_name)
-
-            fig, ax = plt.subplots(figsize=(max(16, len(plot_class_names) * 1.0),
-                                             max(5, len(model_labels) * 0.7)))
-            im = ax.imshow(matrix, aspect="auto", cmap="YlOrRd", vmin=0.0, vmax=1.0)
-
-            ax.set_xticks(range(len(plot_class_names)))
-            ax.set_xticklabels(x_labels, rotation=45, ha="right", fontsize=7)
-            ax.set_yticks(range(len(model_labels)))
-            ax.set_yticklabels([m.replace("_", "-").upper() for m in model_labels], fontsize=9)
-
-            for i in range(len(model_labels)):
-                for j in range(len(plot_class_names)):
-                    val = matrix[i, j]
-                    if val > 0:
-                        text_color = "white" if val < 0.55 else "black"
-                        ax.text(j, i, f"{val:.3f}", ha="center", va="center",
-                                fontsize=7, color=text_color, fontweight="bold")
-
-            cbar = fig.colorbar(im, ax=ax, shrink=0.8)
-            cbar.set_label("AUPRC")
-            ax.set_title(f"Test Per-Class AUPRC (with prevalence) — {probe_type.upper()} Probe ({task.upper()})")
-            plt.tight_layout()
-
-            path = os.path.join(figures_dir,f"{task}_{probe_type}_per_class_heatmap.png")
-            fig.savefig(path, dpi=150, bbox_inches="tight")
-            plt.close(fig)
-            print(f"  ✅ Saved: {path}")
-
-    # --- Write summary table ---
-    summary_path = os.path.join(figures_dir,"summary_table.txt")
-    with open(summary_path, "w") as f:
-        f.write(f"MODEL COMPARISON STUDY SUMMARY — {task.upper()}\n")
-        f.write("=" * 120 + "\n")
-        if task_type == "multi_label":
-            header = (f"{'Model':<20} {'Probe':<8} {'Best LR':<10} "
-                      f"{'Val AUPRC':<12} {'Test AUPRC':<12} "
-                      f"{'Valid/Total':<14} {'Skipped':<10}")
-        else:
-            header = (f"{'Model':<20} {'Probe':<8} {'Best LR':<10} "
-                      f"{'Val Acc':<12} {'Test Acc':<12}")
-        f.write(header + "\n")
-        f.write("-" * 120 + "\n")
-        for r in sorted(all_results, key=lambda x: _get_primary_metric(x), reverse=True):
-            test_m = r.get("test_metrics", {})
-            if task_type == "multi_label":
-                test_val = test_m.get("macro_auprc", 0.0)
-                n_valid = test_m.get("n_valid_classes", "?")
-                n_total = test_m.get("n_total_classes", "?")
-                n_skip = test_m.get("n_skipped_classes", "?")
-                f.write(
-                    f"{r['model']:<20} {r['probe_type']:<8} "
-                    f"{str(r['best_lr']):<10} {r['best_val_metric']:<12.4f} "
-                    f"{test_val:<12.4f} {n_valid}/{n_total:<11} {n_skip:<10}\n"
-                )
+def run_dense(config, out_root, models, probe_types, skip_existing, device):
+    paths = _dense_paths(config, out_root)
+    with open(os.path.join(paths["gt_root"], "classes.json")) as f:
+        classes = json.load(f)
+    seed = config["probe"].get("seed", 42)
+    for model_key in models:
+        todo = [(t, pt) for t in config["tasks"] for pt in probe_types
+                if not (skip_existing and os.path.exists(
+                    os.path.join(paths["probes"][t], model_key, pt, "best_metrics.json")))]
+        if not todo:
+            print(f"[SKIP] {model_key}: all probes have results")
+            continue
+        print(f"\n{'=' * 60}\nModel: {model_key} | probes: {todo}\n{'=' * 60}")
+        emb_dir = os.path.join(paths["emb_root"], model_key, paths["method"])
+        data = load_dense_data(paths["gt_root"], emb_dir, config["tasks"], device,
+                                threads=config.get("load_threads", 2))
+        for task, probe_type in todo:
+            print(f"\n  --- {model_key} | {task} | {probe_type} ---", flush=True)
+            if config["probe"][probe_type].get("method", "sgd") == "l2_cv":
+                state, result = run_dense_probe_l2cv(data, task, probe_type, classes[task], config)
             else:
-                test_val = test_m.get("accuracy", 0.0)
-                f.write(
-                    f"{r['model']:<20} {r['probe_type']:<8} "
-                    f"{str(r['best_lr']):<10} {r['best_val_metric']:<12.4f} {test_val:<12.4f}\n"
-                )
-        f.write("=" * 120 + "\n")
+                state, result = run_dense_probe(data, task, probe_type, classes[task], config, seed)
+            result["model"] = model_key
+            save_dir = os.path.join(paths["probes"][task], model_key, probe_type)
+            os.makedirs(save_dir, exist_ok=True)
+            pth = os.path.join(save_dir, "best_model.pth")
+            tmp = f"{pth}.{socket.gethostname()}.{os.getpid()}.tmp"
+            torch.save(state, tmp)
+            os.replace(tmp, pth)
+            os.chmod(pth, 0o664)
+            _write_json(os.path.join(save_dir, "best_metrics.json"), result)
+            t = result["test_metrics"]
+            if result["method"] == "l2_cv":
+                rf, ex = result["convergence"]["refit"], result["convergence"]["excluded_lambdas"]
+                sel = (f"best lambda {result['best_lambda']:g} (interior: {result['lambda_interior']}), "
+                       f"CV AUPRC {result['cv'][str(result['best_lambda'])]['macro_auprc']:.4f}, refit "
+                       f"{rf['iterations']} iterations, max |grad| {rf['max_abs_grad']:.1e}, converged at the "
+                       f"selected lambda: {result['convergence']['converged_at_selected_lambda']}, excluded "
+                       f"lambdas: {', '.join(ex) or 'none'}")
+            else:
+                sel = (f"best lr {result['best_lr']:g} (interior: {result['lr_interior']}), "
+                       f"val {result['best_val_metric']:.4f}, plateau delta {result['plateau_check']['delta_val']:+.4f}")
+            print(f"  => {sel}; test AUROC {t['macro_auroc']:.4f} AUPRC {t['macro_auprc']:.4f} "
+                  f"({t['n_valid_classes']}/{t['n_total_classes']} classes), {result['seconds']} s", flush=True)
+        del data
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        # Add per-class prevalence summary
-        if task_type == "multi_label" and plot_class_names:
-            f.write("\nPER-CLASS PREVALENCE (from first model's test set)\n")
-            f.write("-" * 80 + "\n")
-            f.write(f"{'Class':<25} {'Train Prev':<14} {'Val Prev':<14} {'Test Prev':<14} {'#Pos':<8} {'Valid':<8}\n")
-            f.write("-" * 80 + "\n")
-            # Get prevalence from first result's test metrics
-            first_test_m = all_results[0].get("test_metrics", {})
-            first_per_class = first_test_m.get("per_class", {})
-            for cls_name in plot_class_names:
-                info = first_per_class.get(cls_name, {})
-                train_p = info.get("train_prevalence")
-                val_p = info.get("val_prevalence")
-                test_p = info.get("eval_prevalence")
-                n_pos = info.get("eval_positive_count", 0)
-                valid = "Yes" if info.get("sufficient_data") else "No"
-                f.write(
-                    f"{cls_name:<25} "
-                    f"{train_p if train_p is not None else 'N/A':<14} "
-                    f"{val_p if val_p is not None else 'N/A':<14} "
-                    f"{test_p if test_p is not None else 'N/A':<14} "
-                    f"{n_pos:<8} {valid:<8}\n"
-                )
-            f.write("-" * 80 + "\n")
-    print(f"  ✅ Saved: {summary_path}")
+
+def consolidate_dense(config, out_root):
+    """Dense-probe table (json, csv, markdown, LaTeX rows) over every model with results.
+    Fails if an l2_cv cell did not converge at its selected lambda (refit or a CV fit), or
+    if a column's models differ in volumes or test rows. Cells report the test macro over
+    the classes every model of the column evaluates (own-class macros kept, dropped classes
+    listed; dense_probes.json records each column's models and common classes), so only a
+    consolidation over the final model set gives final numbers; evaluated-class
+    differences between models are listed."""
+    paths = _dense_paths(config, out_root)
+    cols = [(t, pt) for t in ("rex", "totalseg") for pt in ("cls", "patch")]
+    names = config.get("display_names", {})
+    rows, missing, results, unconverged = [], [], {}, []
+    for model_key in config["models"]:
+        row = {"model": model_key, "display_name": names.get(model_key, model_key)}
+        for t, pt in cols:
+            p = os.path.join(paths["probes"][t], model_key, pt, "best_metrics.json")
+            if not os.path.exists(p):
+                missing.append(f"{model_key}/{t}/{pt}")
+                continue
+            with open(p) as f:
+                r = json.load(f)
+            results[model_key, f"{t}_{pt}"] = r
+            tm = r["test_metrics"]
+            cell = {"auroc": tm["macro_auroc"], "auprc": tm["macro_auprc"],
+                    "n_valid_classes": tm["n_valid_classes"], "n_total_classes": tm["n_total_classes"],
+                    "class_rule": tm.get("class_rule"), "method": r.get("method", "sgd"), "n_test": r["n_test"]}
+            if cell["method"] == "l2_cv":
+                conv, lam = r["convergence"], r["best_lambda"]
+                cv_sel, rf = conv["cv_at_selected_lambda"], conv["refit"]
+                ok = rf["converged"] and all(i["converged"] for i in cv_sel)
+                cell.update(best_lambda=lam, lambda_interior=r["lambda_interior"],
+                            convergence={"converged_at_selected_lambda": ok, "refit": rf,
+                                         "cv_selected_lambda_converged": sum(i["converged"] for i in cv_sel),
+                                         "cv_selected_lambda_max_abs_grad": max(i["max_abs_grad"] for i in cv_sel),
+                                         "excluded_lambdas": sorted(conv["excluded_lambdas"], key=float),
+                                         "grad_tol": conv["grad_tol"]})
+                line = (f"{model_key} {t}_{pt}: lambda {lam:g}, refit {rf['iterations']} iterations max |grad| "
+                        f"{rf['max_abs_grad']:.1e}, CV fits at lambda {sum(i['converged'] for i in cv_sel)}/"
+                        f"{len(cv_sel)} converged (max |grad| {max(i['max_abs_grad'] for i in cv_sel):.1e}), "
+                        f"excluded lambdas: {', '.join(sorted(conv['excluded_lambdas'], key=float)) or 'none'}")
+                print(line)
+                if not ok:
+                    unconverged.append(line)
+            else:
+                cell.update(best_lr=r["best_lr"], best_epoch=r["best_epoch"], lr_interior=r["lr_interior"],
+                            plateau_delta_val=r["plateau_check"]["delta_val"])
+            row[f"{t}_{pt}"] = cell
+        rows.append(row)
+    if unconverged:
+        raise ValueError("Dense-probe l2_cv cells not converged at the selected lambda (max |gradient| above "
+                         "grad_tol):\n  " + "\n  ".join(unconverged))
+    problems, notes = _check_columns(results, [f"{t}_{pt}" for t, pt in cols])
+    common_classes = {}
+    for t, pt in cols:
+        p, info = _common_class_macros(results, rows, f"{t}_{pt}")
+        problems += p
+        if info:
+            common_classes[f"{t}_{pt}"] = info
+            print(f"{t}_{pt}: test macros over the {info['n_classes']} classes common to "
+                  f"{', '.join(info['models'])}")
+    if problems:
+        raise ValueError("Dense-probe cells are not comparable across models:\n  " + "\n  ".join(problems))
+
+    os.makedirs(paths["table"], exist_ok=True)
+    _write_json(os.path.join(paths["table"], "dense_probes.json"),
+                {"protocol": config["protocol"], "columns": [f"{t}_{pt}" for t, pt in cols],
+                 "rows": rows, "missing": missing, "class_differences": notes,
+                 "common_classes": common_classes})
+    keys = [f"{t}_{pt}" for t, pt in cols]
+    best = {(k, m): max((r[k][m] for r in rows if k in r), default=None)
+            for k in keys for m in ("auroc", "auprc")}
+    csv = ["model," + ",".join(f"{k}_{m}" for k in keys for m in ("auroc", "auprc"))]
+    md = ["| Model | " + " | ".join(f"{k} {m.upper()}" for k in keys for m in ("auroc", "auprc")) + " |",
+          "|---" * (1 + 2 * len(keys)) + "|"]
+    tex = []
+    for r in rows:
+        vals = [r[k][m] if k in r else None for k in keys for m in ("auroc", "auprc")]
+        csv.append(r["model"] + "," + ",".join("" if v is None else f"{v:.4f}" for v in vals))
+        md.append(f"| {r['display_name']} | " + " | ".join("–" if v is None else f"{v:.3f}" for v in vals) + " |")
+        cells = []
+        for (k, m), v in zip([(k, m) for k in keys for m in ("auroc", "auprc")], vals):
+            if v is None:
+                cells.append("--")
+            else:
+                s = f"{v:.3f}"
+                cells.append(f"\\textbf{{{s}}}" if f"{best[(k, m)]:.3f}" == s else s)
+        tex.append(f"{r['display_name']} & " + " & ".join(cells) + " \\\\")
+    for name, lines in (("dense_probes.csv", csv), ("dense_probes.md", md), ("dense_probes_rows.tex", tex)):
+        p = os.path.join(paths["table"], name)
+        with open(p, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(p, 0o664)
+    print("\n".join(md))
+    if notes:
+        print("\nEvaluated classes differ between models (test macros use the classes common to "
+              "each column's models):\n  " + "\n  ".join(notes))
+    if missing:
+        print(f"\nMissing ({len(missing)}): {', '.join(missing)}")
+    print(f"\nDense-probe table written to {paths['table']}")
 
 
 # ---------------------------------------------------------------------------
@@ -1071,11 +909,11 @@ def generate_visualizations(all_results, config):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run model comparison study: linear probe training + visualization"
+        description="Slice-level and patch-level linear probes on frozen encoders"
     )
     parser.add_argument(
         "--config", type=str, required=True,
-        help="Path to linear_probe_model_comparison_{rex,ts}.yaml"
+        help="Path to configs/dense_probes.yaml"
     )
     parser.add_argument(
         "--models", type=str, nargs="*", default=None,
@@ -1084,84 +922,35 @@ def main():
     parser.add_argument(
         "--probe-types", type=str, nargs="*", default=None,
         choices=["cls", "patch"],
-        help="Specific probe types to run (default: all from config)"
+        help="Specific probe types to run (default: both)"
     )
     parser.add_argument(
         "--skip-existing", action="store_true",
         help="Skip models that already have results"
     )
+    parser.add_argument(
+        "--out-root", type=str, required=True,
+        help="Root of the ground truth, features and probe outputs"
+    )
+    parser.add_argument(
+        "--consolidate", action="store_true",
+        help="Only write the table over every model with results"
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
-    exp_cfg = config["experiment"]
-    emb_cfg = config["embeddings"]
-
-    models = args.models if args.models else emb_cfg["models"]
-    probe_types = args.probe_types if args.probe_types else exp_cfg["probe_types"]
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
-    print(f"Task: {config['task']}")
-    print(f"Models: {models}")
-    print(f"Probe types: {probe_types}")
-    print(f"Learning rates: {exp_cfg['learning_rates']}")
-
-    all_results = []
-
-    for model_key in models:
-        for probe_type in probe_types:
-            # Check if already done
-            save_dir = os.path.join(exp_cfg["save_root"], model_key, probe_type)
-            results_path = os.path.join(save_dir, "best_metrics.json")
-
-            if args.skip_existing and os.path.exists(results_path):
-                print(f"\n[SKIP] {model_key}/{probe_type} — already has results")
-                with open(results_path, "r") as f:
-                    all_results.append(json.load(f))
-                continue
-
-            try:
-                result = run_grid_search(model_key, probe_type, config, device)
-                all_results.append(result)
-            except Exception as e:
-                print(f"\n[ERROR] {model_key}/{probe_type}: {e}")
-                import traceback
-                traceback.print_exc()
-
-    # --- Save consolidated results JSON ---
-    if all_results:
-        save_consolidated_results(all_results, config)
-
-    # --- Generate visualizations ---
-    if all_results:
-        print("\n" + "=" * 60)
-        print("Generating visualizations...")
-        print("=" * 60)
-        generate_visualizations(all_results, config)
-
-    # --- Print summary ---
-    print("\n" + "=" * 100)
-    print("MODEL COMPARISON STUDY SUMMARY")
-    print("=" * 100)
-    metric_name = "AUPRC" if config["task_type"] == "multi_label" else "Accuracy"
-    header = f"{'Model':<20} {'Probe':<8} {'Best LR':<10} {'Val ' + metric_name:<14} {'Test ' + metric_name:<14}"
-    print(header)
-    print("-" * 100)
-    for r in sorted(all_results, key=lambda x: (
-        x.get("test_metrics", {}).get("macro_auprc", 0.0)
-        if config["task_type"] == "multi_label"
-        else x.get("test_metrics", {}).get("accuracy", 0.0)
-    ), reverse=True):
-        test_m = r.get("test_metrics", {})
-        if config["task_type"] == "multi_label":
-            test_val = test_m.get("macro_auprc", 0.0)
-        else:
-            test_val = test_m.get("accuracy", 0.0)
-        print(
-            f"{r['model']:<20} {r['probe_type']:<8} "
-            f"{str(r['best_lr']):<10} {r['best_val_metric']:<14.4f} {test_val:<14.4f}"
-        )
-    print("=" * 100)
+    if config.get("protocol") not in ("dense_v4", "dense_v5"):
+        sys.exit(f"{args.config}: protocol must be dense_v4 or dense_v5")
+    if not isinstance(config, dict):
+        from omegaconf import OmegaConf
+        config = OmegaConf.to_container(config, resolve=True)
+    if args.consolidate:
+        consolidate_dense(config, args.out_root)
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"Device: {device} | protocol {config['protocol']} | out root {args.out_root}")
+        run_dense(config, args.out_root, args.models or config["models"],
+                  args.probe_types or ["cls", "patch"], args.skip_existing, device)
 
 
 if __name__ == "__main__":

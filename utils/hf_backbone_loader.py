@@ -1,70 +1,39 @@
 """
-Unified HuggingFace Backbone Loader for Ablation Study.
+Frozen ViT backbones for the dense (slice-level and patch-level) probes.
 
-Loads all 6 frozen ViT backbones:
-  - Kentucky-Open-Science/DALE-CT-0   (timm, patch_size=16, img_size=512,  no registers)
-  - Kentucky-Open-Science/DALE-CT-1S  (timm, patch_size=14, img_size=518,  no registers)
-  - Kentucky-Open-Science/DALE-CT-2S  (timm, patch_size=16, img_size=512,  no registers)
-  - DALE-CT-1S-v2                       (timm, patch_size=16, img_size=512,  no registers, LOCAL ckpt)
+  - evn13/DALE-CT-U, -G1, -G2, -D1, -D2  (timm ViT-L, patch_size=16, img_size=512, no registers)
   - Kentucky-Open-Science/Finetuned-DINOv2-Chest-CT  (HF transformers, patch_size=14, img_size=518, 4 registers)
-  - DALE-CT-0-L ("chest")               (timm, patch_size=16, img_size=512,  no registers, LOCAL ckpt; full 296k pool)
-
-Each model is loaded once and cached for reuse across embedding extraction runs.
 
 Usage:
     from utils.hf_backbone_loader import load_backbone, BACKBONE_SPECS
-    model, spec = load_backbone("lejepa_0")
+    model, spec = load_backbone("dale_ct_d2")
 """
-
-import os
-import sys
 
 import torch
 import torch.nn as nn
 
+
+def _dale_ct_spec(name):
+    """The five DALE-CT encoders share one architecture: ViT-L/16, one input channel."""
+    return {
+        "repo_id": f"evn13/{name}",
+        "backbone_type": "timm",
+        "patch_size": 16,
+        "native_img_size": 512,
+        "in_chans": 1,
+        "embed_dim": 1024,
+        "num_register_tokens": 0,
+        "display_name": name,
+    }
+
+
 # --- Model specifications ---
 BACKBONE_SPECS = {
-    "lejepa_0": {
-        "repo_id": "Kentucky-Open-Science/DALE-CT-0",
-        "backbone_type": "timm",
-        "patch_size": 16,
-        "native_img_size": 512,
-        "in_chans": 1,
-        "embed_dim": 1024,
-        "num_register_tokens": 0,
-        "display_name": "LeJEPA-0",
-    },
-    "lejepa_1s": {
-        "repo_id": "Kentucky-Open-Science/DALE-CT-1S",
-        "backbone_type": "timm",
-        "patch_size": 14,
-        "native_img_size": 518,
-        "in_chans": 1,
-        "embed_dim": 1024,
-        "num_register_tokens": 0,
-        "display_name": "LeJEPA-1S",
-    },
-    "lejepa_2s": {
-        "repo_id": "Kentucky-Open-Science/DALE-CT-2S",
-        "backbone_type": "timm",
-        "patch_size": 16,
-        "native_img_size": 512,
-        "in_chans": 1,
-        "embed_dim": 1024,
-        "num_register_tokens": 0,
-        "display_name": "LeJEPA-2S",
-    },
-    "lejepa_1s_v2": {
-        # DALE-CT-1S-v2: 2S architecture (patch16, dense+global TS soft labels, ReX-inert).
-        "repo_id": "Kentucky-Open-Science/DALE-CT-1S-v2",
-        "backbone_type": "timm",
-        "patch_size": 16,
-        "native_img_size": 512,
-        "in_chans": 1,
-        "embed_dim": 1024,
-        "num_register_tokens": 0,
-        "display_name": "LeJEPA-1S-v2",
-    },
+    "dale_ct_u": _dale_ct_spec("DALE-CT-U"),
+    "dale_ct_g1": _dale_ct_spec("DALE-CT-G1"),
+    "dale_ct_g2": _dale_ct_spec("DALE-CT-G2"),
+    "dale_ct_d1": _dale_ct_spec("DALE-CT-D1"),
+    "dale_ct_d2": _dale_ct_spec("DALE-CT-D2"),
     "dinov2_ct": {
         "repo_id": "Kentucky-Open-Science/Finetuned-DINOv2-Chest-CT",
         "backbone_type": "hf",
@@ -73,67 +42,19 @@ BACKBONE_SPECS = {
         "in_chans": 1,
         "embed_dim": 1024,
         "num_register_tokens": 4,
-        "display_name": "DINOv2-CT",
-    },
-    # --- Depth-aware (2.5D) vs pure-2D ViT-Base LeJEPA ablation backbones
-    #     (manuscript Table V). dinov2_with_registers ViT-Base (depth12, dim768,
-    #     heads12, patch14, 518, 4 regs, 1ch) -- SAME model_type as dinov2_ct
-    #     but Base scale. DINOv2-init, 35k iter, CT-RATE, norm_type=
-    #     div1000. ONLY difference
-    #     between the two arms is slab_size=12.0 (2.5D) vs single_slice=true (2D).
-    #     NOT on the Hub -- loaded from LOCAL iter_35000 dirs via
-    #     AutoModel.from_pretrained (dir holds config.json + model.safetensors). ---
-    "lejepa_base_25d": {
-        "repo_id": "/app/project/ibi-staff/CT-JEPA/outputs/Guided_Chest_CT_LeJEPA_V2_base_iso_pretrained/model_checkpoints/iter_35000",
-        "backbone_type": "hf",
-        "patch_size": 14,
-        "native_img_size": 518,
-        "in_chans": 1,
-        "embed_dim": 768,
-        "num_register_tokens": 4,
-        "display_name": "LeJEPA-Base-2.5D",
-    },
-    "lejepa_base_2d": {
-        "repo_id": "/app/project/ibi-staff/CT-JEPA/outputs/Guided_Chest_CT_LeJEPA_V2_base_iso_pretrained_2d/model_checkpoints/iter_35000",
-        "backbone_type": "hf",
-        "patch_size": 14,
-        "native_img_size": 518,
-        "in_chans": 1,
-        "embed_dim": 768,
-        "num_register_tokens": 4,
-        "display_name": "LeJEPA-Base-2D",
-    },
-    "lejepa_0_chest": {
-        # DALE-CT-0-L: variant-0 pure SSL on the full ~296k multi-source pool
-        # (iter_191357, no aux head, ViT-L/patch16). The clip/mean/std fields are
-        # its TRAINING z-score stats (full-pool foreground fit); the embed
-        # preprocessor reads these per-model so 0-L features are normalized with
-        # its own stats, not the CT-RATE defaults the other models use.
-        "repo_id": "Kentucky-Open-Science/DALE-CT-0-L",
-        "backbone_type": "timm",
-        "patch_size": 16,
-        "native_img_size": 512,
-        "in_chans": 1,
-        "embed_dim": 1024,
-        "num_register_tokens": 0,
-        "display_name": "DALE-CT-0-L",
-        "clip_min": -940.8,
-        "clip_max": 923.1,
-        "mean_hu": -25.03,
-        "std_hu": 246.87,
+        "display_name": "Finetuned DINOv2",
     },
 }
 
 # All model keys in canonical order
-ALL_MODEL_KEYS = ["lejepa_0", "lejepa_1s", "lejepa_2s", "lejepa_1s_v2", "dinov2_ct", "lejepa_0_chest"]
+ALL_MODEL_KEYS = ["dinov2_ct", "dale_ct_u", "dale_ct_g1", "dale_ct_g2", "dale_ct_d1", "dale_ct_d2"]
 
 
 def load_backbone_timm(repo_id: str, in_chans: int, patch_size: int, img_size: int,
                        weights_path: str | None = None) -> nn.Module:
     """
-    Load a timm-based LeJEPA backbone from HuggingFace Hub, or from a local
-    safetensors checkpoint when weights_path is given (used for DALE-CT-1S-v2,
-    which is not published to the Hub).
+    Load a timm-based DALE-CT backbone from the Hugging Face Hub, or from a local
+    safetensors checkpoint when weights_path is given.
 
     Uses the pattern from the model card:
         timm.create_model("vit_large_patch14_dinov2", ...)
@@ -205,7 +126,7 @@ def load_backbone(model_key: str, attn_implementation: str | None = None) -> tup
     Load a frozen backbone by model key.
 
     Args:
-        model_key: One of 'lejepa_0', 'lejepa_1s', 'lejepa_2s', 'lejepa_1s_v2', 'dinov2_ct'.
+        model_key: A key of BACKBONE_SPECS ('dale_ct_u', ..., 'dale_ct_d2', 'dinov2_ct').
         attn_implementation: forwarded to HF loader only (e.g. "eager" to
             materialize attentions). timm path is unaffected.
 

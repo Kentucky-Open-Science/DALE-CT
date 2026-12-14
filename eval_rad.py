@@ -19,10 +19,10 @@ def load_config(path):
 
 def map_ctrate_to_rad(y_prob_18, fixed_thresholds, ct_rate_classes, rad_classes):
     """
-    Map 18 CT-RATE-huggingface-downloads probe outputs down to the 16 RAD-ChestCT evaluation classes.
+    Map 18 CT-RATE probe outputs down to the 16 RAD-ChestCT evaluation classes.
 
     Calcification = max probability (and OR'd binary prediction) of the two
-    CT-RATE-huggingface-downloads calcification labels (Arterial wall calcification, Coronary artery
+    CT-RATE calcification labels (Arterial wall calcification, Coronary artery
     wall calcification); all other classes map 1:1. Factored from
     evaluate_transfer so the error-bars bootstrap can reuse the exact mapping.
     Returns (y_prob_16, y_pred_16).

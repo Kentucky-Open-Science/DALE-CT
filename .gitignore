@@ -1,9 +1,8 @@
-# === sync policy: data and artifacts never reach GitHub ===
-# (canonical copy lives in Atlas config/; a pre-commit hook additionally
-#  blocks any file >50 MB regardless of name)
-data/
+# Data and artifacts stay out of git (datasets/, outputs/ and weights/ are the default roots)
+# (no data/ ignore here: DALE-CT's data/ dir holds code, not datasets)
 datasets/
 outputs/
+weights/
 output/
 results/
 checkpoints/
@@ -24,4 +23,3 @@ __pycache__/
 .venv/
 .DS_Store
 .idea/
-.claude/settings.local.json

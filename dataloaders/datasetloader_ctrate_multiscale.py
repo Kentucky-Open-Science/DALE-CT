@@ -62,17 +62,8 @@ class MultiScaleSliceProcessor:
             volume = torch.clamp(volume, -1.0, 1.0)
             return volume
 
-        elif self.norm_mode == 'dinomx':
-            # v628/DINOMX native pipeline (dinomx/extract_embeddings.py):
-            #   1. Clip to corpus HU range (e.g. [-1024, 3071])
-            #   2. Z-score with pinned corpus stats directly on HU values
-            #      (mean/std are raw HU, not 0-1 scaled — no intermediate mapping)
-            volume = torch.clamp(volume, self.clip_min, self.clip_max)
-            volume = (volume - self.mean_hu) / self.std_hu
-            return volume
-
         else:
-            # Original TAP-CT/LeJEPA dataset-dependent mapping
+            # Clip to [clip_min, clip_max] HU, scale to [0, 1], then standardize with norm_mean / norm_std
             volume = torch.clamp(volume, self.clip_min, self.clip_max)
             range_val = self.clip_max - self.clip_min
             volume = (volume - self.clip_min) / (range_val if range_val > 0 else 1.0)
@@ -271,7 +262,7 @@ class CTMultiScaleDataset(Dataset):
         self.config = config
         self.files = sorted([f for f in os.listdir(data_dir) if f.endswith(('.npy', '.npz'))])
 
-        # Optional exact-volume filter (Stage 2 fair-train): allowed_volume_names is a
+        # Optional exact-volume filter: allowed_volume_names is a
         # set of full VolumeName strings with .nii.gz extension (e.g. 'train_679_a_1.nii.gz'),
         # matching the on-disk .npy by base name. When provided, drop everything not in
         # the set BEFORE label loading so __len__ reflects the subset and no label lookup
@@ -327,7 +318,7 @@ class CTMultiScaleDataset(Dataset):
 
         # Only attempt to match labels if we loaded them
         if self.has_labels:
-            # 1. CT-RATE-huggingface-downloads format (e.g., valid_1_a_1.nii.gz)
+            # 1. CT-RATE format (e.g., valid_1_a_1.nii.gz)
             base_name = filename.replace('.npy', '.nii.gz').replace('.npz', '.nii.gz')
             # 2. RAD-ChestCT format (e.g., trn24737)
             alt_name = filename.replace('.npy', '').replace('.npz', '')
@@ -508,8 +499,8 @@ def get_npy_validation_dataset(config, data_dir, label_csv, max_patients=200, se
                 patient_id = match.group(1)
                 patient_to_unique_scans.setdefault(patient_id, {})['a'] = (1, f)
 
-    # When an explicit allowed_volume_names set is given (e.g. Stage 2 ckpt-val
-    # drawn from a train_*.npy dir), do NOT raise on the empty patient map -- the
+    # When an explicit allowed_volume_names set is given (e.g. volumes drawn from a
+    # train_*.npy dir), do NOT raise on the empty patient map -- the
     # valid_-regex above assumes valid_* names and legitimately matches nothing in
     # a train_* dir; the allowed-name branch below builds selected_files directly.
     if not patient_to_unique_scans and allowed_volume_names is None:

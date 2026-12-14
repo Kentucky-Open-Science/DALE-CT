@@ -167,7 +167,7 @@ def run_inference_3d(model, dataloader, accelerator, config, output_dir, slice_b
     print(f"✅ Rank {accelerator.process_index} inference complete. Embeddings saved to {emb_dir}")
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate embeddings from CT-RATE-huggingface-downloads dataset")
+    parser = argparse.ArgumentParser(description="Generate embeddings from CT-RATE dataset")
     parser.add_argument("--config_file", type=str, default="ctrate_embeddings.yaml", help="Path to config")
     parser.add_argument("--slice_batch_size", type=int, default=32, help="Batch size for slices")
     args = parser.parse_args()

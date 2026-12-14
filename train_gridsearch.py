@@ -277,7 +277,7 @@ def train_one_config(train_loader, val_loader, lr, pooling, config, device, seed
 
 
 def run_experiment(config, train_dataset, val_dataset, device):
-    import wandb  # optional dependency; only needed for the v628 grid-search path
+    import wandb  # optional dependency; only needed for the standalone grid search below
 
     best_overall_auprc = 0.0
     best_config_str = ""

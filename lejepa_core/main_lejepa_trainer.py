@@ -2,6 +2,7 @@ import gc
 import os
 import time
 import torch
+import torch.distributed as dist
 from data.collate import lejepa_collate_fn
 from data.guided_data_augmentation_CT_RATE import BatchedGuidedDataAugmentationDINO_CT
 from lejepa_core.lejepa_ssl_arch import SSLMetaArch
@@ -99,6 +100,7 @@ class Trainer:
 
     def save_checkpoint(self, iteration, sample_imgs=None):  
         """Save training checkpoint."""
+        self._log_aux_head_state(f"iter {iteration}, saved")
         self.checkpoint_manager.save(iteration=iteration) 
         self.backbone_checkpoint_manager.save(iteration=iteration) 
         
@@ -117,7 +119,79 @@ class Trainer:
                     iteration=iteration, 
                     backbone_model=unwrapped_lejepa.backbone
                 )
-                     
+
+    def _missing_checkpoint_files(self, iteration):
+        """Files of checkpoint iter_<iteration> that are missing or empty: the resume files in
+        the train checkpoint directory and the backbone weights the evals read."""
+        train_dir = os.path.join(self.checkpoint_manager.rank_save_dir, f"iter_{iteration}")
+        model_dir = os.path.join(self.backbone_checkpoint_manager.save_dir, f"iter_{iteration}")
+        names = ["model.pt", "optimizer.pt", "rng.pt", "app_state.pt"]
+        if getattr(self.checkpoint_manager, 'scheduler', None):
+            names.append("scheduler.pt")
+        weights = "adapter_model.safetensors" if getattr(self.config.train, 'use_lora', False) else "model.safetensors"
+        paths = [os.path.join(train_dir, n) for n in names] + [os.path.join(model_dir, weights)]
+        return [p for p in paths if not (os.path.isfile(p) and os.path.getsize(p) > 0)]
+
+    def _time_limit_reached(self):
+        """max_train_seconds has passed on any rank. All-reduced, so every rank breaks at the
+        same iteration: a rank that broke alone would enter save_checkpoint while the others
+        enter the next DDP step (a deadlock)."""
+        stop = torch.tensor([float(time.time() - self.train_start_time > self.max_train_seconds)],
+                            device=self.accelerator.device)
+        if dist.is_initialized():
+            dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+        return stop.item() > 0
+
+    def _resumed_checkpoint_complete(self, iteration):
+        """The job resumed from iter_<iteration> and ran no step (a tail that starts at
+        max_iter), and that checkpoint's files are all there, on every rank. All-reduced, so
+        every rank makes the same save decision: the save has barriers."""
+        if iteration != self.start_iteration:
+            return False
+        complete = torch.tensor([float(not self._missing_checkpoint_files(iteration))],
+                                device=self.accelerator.device)
+        if dist.is_initialized():
+            dist.all_reduce(complete, op=dist.ReduceOp.MIN)
+        return complete.item() > 0
+
+    def _log_aux_head_state(self, when):
+        """Norms of the aux head weights and of their AdamW first moments, logged at every
+        checkpoint save and right after a resume: equal values show the resume restored them."""
+        head = getattr(self.ssl_model, 'aux_head', None)
+        if head is None:
+            return
+        state = self.ssl_model.optimizer.state
+        parts = []
+        for n, p in head.named_parameters():
+            if p.ndim > 1:
+                m = state.get(p, {}).get('exp_avg')
+                parts.append(f"|{n}| {p.detach().float().norm().item():.9e} |exp_avg| "
+                             + ("none" if m is None else f"{m.float().norm().item():.9e}"))
+        write_to_main_log(accelerator=self.accelerator, result=f"[aux-head] {when}: " + "; ".join(parts))
+
+    def _log_mask_check(self, data, iteration, totals, last):
+        """Log the share of slabs in this batch with any TS / ReX foreground, so a
+        run that silently reads all-zero masks shows up in the first log lines."""
+        ts = sum(any(bool(m.any()) for m in recons) for recons in data['ts_masks_list'])
+        rex = sum(any(bool(m.any()) for m in recons) for recons in data['rex_masks_list'])
+        is_rex = int(data['is_rex_shard'].sum()) if 'is_rex_shard' in data else 0
+        n = len(data['ts_masks_list'])
+        # Fixed-count ReX oversampling (dataset.rex_per_batch): forced slots are flagged.
+        slots = int(data['rex_slot'].sum()) if 'rex_slot' in data else 0
+        for i, v in enumerate((ts, rex, is_rex, n, slots)):
+            totals[i] += v
+        write_to_main_log(accelerator=self.accelerator,
+                          result=f"[mask-check] iter {iteration}: slabs with TS foreground {ts}/{n} ({ts / n:.3f}), "
+                                 f"ReX foreground {rex}/{n} ({rex / n:.3f}), is_rex_shard {is_rex}/{n}"
+                                 + (f" = {slots} ReX slots + {is_rex - slots} natural" if 'rex_slot' in data else ""))
+        if last:
+            ts_t, rex_t, is_rex_t, n_t, slots_t = totals
+            write_to_main_log(accelerator=self.accelerator, type='info' if ts_t else 'warning',
+                              result=f"[mask-check] summary over {n_t} slabs: TS foreground {ts_t / n_t:.3f}, "
+                                     f"ReX foreground {rex_t / n_t:.3f}, is_rex_shard {is_rex_t / n_t:.3f}"
+                                     + (f" ({slots_t} in ReX slots)" if slots_t else "")
+                                     + ("" if ts_t else " -- no TS foreground at all: masks are not being read"))
+
     def train(self):
         max_iter = self.config.train.max_iterations
         self.max_train_seconds = getattr(self.config.train, 'max_train_seconds', None)
@@ -130,7 +204,7 @@ class Trainer:
             accelerator=self.accelerator
         )
 
-        # Tell resumable dataloaders (e.g. multisource_zarr) to skip to the resume
+        # Tell resumable dataloaders (those with set_resume) to skip to the resume
         # position so the batch stream matches a continuous run.
         if hasattr(self.dataset, 'set_resume'):
             self.dataset.set_resume(self.start_iteration)
@@ -154,6 +228,7 @@ class Trainer:
                 accelerator=self.accelerator, 
                 result=f"Resuming {self.model_name} from iteration {self.start_iteration}"
             ) 
+            self._log_aux_head_state(f"resumed at iter {self.start_iteration}")
         else:
             write_to_main_log(
                 accelerator=self.accelerator, 
@@ -166,8 +241,11 @@ class Trainer:
         else:
             train_data = self.accelerator.prepare(self.train_loader)
         iteration = self.start_iteration
+        saved_iteration = None  # the iteration the loop last checkpointed
         do_initialize = iteration > 0
         self.train_start_time = time.time()
+        mask_check_batches = getattr(self.config.train, 'mask_check_batches', 20)
+        mask_check_totals = [0, 0, 0, 0, 0]  # slabs with TS fg, with ReX fg, is_rex, all, in ReX slots
 
         # Training loop
         for data in train_data:
@@ -175,6 +253,9 @@ class Trainer:
             labels = None
 
             if self.gpu_aug and isinstance(data, dict) and 'volumes_list' in data:
+                if mask_check_batches > 0 and self.accelerator.is_main_process:
+                    mask_check_batches -= 1
+                    self._log_mask_check(data, iteration, mask_check_totals, last=mask_check_batches == 0)
                 # --- GPU Augmentation Path ---
                 # Device placement is now natively handled inside the augmentor
                 # to support varying nested lists of reconstructions cleanly.
@@ -211,7 +292,7 @@ class Trainer:
 
             if iteration >= max_iter or self.ssl_model.early_stop_triggered:
                 break
-            if self.max_train_seconds is not None and (time.time() - self.train_start_time) > self.max_train_seconds:
+            if self.max_train_seconds is not None and self._time_limit_reached():
                 if self.accelerator.is_main_process:
                     write_to_main_log(
                         accelerator=self.accelerator,
@@ -244,25 +325,48 @@ class Trainer:
             if should_save and iteration > 0:
                 # Get first view of first few images for visualization 
                 self.save_checkpoint(iteration=iteration, sample_imgs=crops['global_crops'].flatten(0, 1)  )
+                saved_iteration = iteration
                     
             self.accelerator.wait_for_everyone()
         
-        # Final checkpoint
-        self.save_checkpoint(iteration=iteration, sample_imgs=crops['global_crops'].flatten(0, 1) )
+        # Final checkpoint, unless this iteration is already saved: the loop has just saved it, or
+        # the job resumed from it, ran no step, and its files are complete. A second save of the
+        # same directory deletes the complete checkpoint if it fails (both checkpointers remove
+        # the target directory on any save error), and a kill partway through leaves truncated
+        # files that resume accepts (it checks only that they exist).
+        if saved_iteration != iteration:
+            if self._resumed_checkpoint_complete(iteration):
+                write_to_main_log(accelerator=self.accelerator,
+                                  result=f"Resumed at iteration {iteration} and ran no step: its checkpoint "
+                                         f"is complete, so it is not saved again")
+            else:
+                self.save_checkpoint(iteration=iteration, sample_imgs=crops['global_crops'].flatten(0, 1) )
 
         # Chained-job DONE sentinel: write DONE only on natural completion
         # (iteration >= max_iter). Time-limit (max_train_seconds) breaks do NOT
         # write it, so the next chained job resumes from the latest checkpoint.
-        # Tail jobs in the afterany chain exit 0 immediately if DONE exists.
+        # Tail jobs in the afterany chain exit 0 immediately if DONE exists. Save errors are
+        # logged, not raised, so DONE also waits for the final checkpoint files on disk;
+        # without them rank 0 raises below and the next chained job resumes.
+        missing = []
         if self.accelerator.is_main_process and iteration >= max_iter:
             run_dir = os.path.join(self.config.output_folders.main_output,
                                    self.config.train.model_name)
-            open(os.path.join(run_dir, "DONE"), 'w').close()
-            write_to_main_log(accelerator=self.accelerator,
-                              result=f"Reached max_iter={max_iter}; wrote DONE sentinel to {run_dir}")
+            missing = self._missing_checkpoint_files(iteration)
+            if missing:
+                write_to_main_log(accelerator=self.accelerator, type='error',
+                                  result=f"Final checkpoint iter_{iteration} is incomplete (missing or empty: "
+                                         f"{', '.join(missing)}); DONE not written")
+            else:
+                open(os.path.join(run_dir, "DONE"), 'w').close()
+                write_to_main_log(accelerator=self.accelerator,
+                                  result=f"Reached max_iter={max_iter}; wrote DONE sentinel to {run_dir}")
 
         # Plot training health if using WeightWatcher
         if self.accelerator.is_main_process and getattr(self.ssl_model.scheduler, 'use_ww', False):
             self.ssl_model.scheduler.plot_training_health()
             
         self.accelerator.wait_for_everyone()
+        if missing:
+            raise RuntimeError(f"Final checkpoint iter_{iteration} is incomplete: {missing}; "
+                               f"re-submit to resume from the latest complete checkpoint")

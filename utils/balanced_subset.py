@@ -1,5 +1,5 @@
 """
-Balanced Subset Selection for CT-RATE-huggingface-downloads Embedding Generation.
+Balanced Subset Selection for CT-RATE Embedding Generation.
 
 Selects a subset of patients that maximizes label balance across 18 disease
 findings. Only the first scan per patient is considered (lowest recon number).

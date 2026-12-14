@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y \
     python3.12-venv \
     python3.12-dev \
     python3-pip \
-    slurm-client \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Set Python 3.12 as the default 'python3' interpreter
@@ -65,8 +64,8 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV PATH="/app/venv/bin:$PATH"
 
 # 8. Create necessary directories and set permissions
-RUN mkdir -p /app/outputs /app/dataset /app/configs /app/neuropath_dataset /app/checkpoints && \
-    chmod -R 777 /app/outputs /app/dataset /app/configs /app/neuropath_dataset /app/checkpoints
+RUN mkdir -p /app/outputs /app/dataset /app/configs /app/checkpoints && \
+    chmod -R 777 /app/outputs /app/dataset /app/configs /app/checkpoints
  
 # Check Python version on startup
 CMD ["python", "--version"]

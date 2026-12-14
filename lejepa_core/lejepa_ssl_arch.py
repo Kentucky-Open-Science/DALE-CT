@@ -4,7 +4,6 @@ import torch
 import torch.distributed as dist
 from torch import nn    
 from lejepa_core.SIGReg import SIGReg
-from lejepa_core.VISReg import VISReg
 from utils.config import load_model_configs
 from utils.logger_utils import write_to_main_log
 from utils.wandb_utils import log_metrics_wandb
@@ -41,33 +40,11 @@ class SSLMetaArch(nn.Module):
         self.model_params = load_model_configs(self.model_type) 
         self.device = accelerator.device 
         
-        # --- Regularizer config (SIGReg default; VISReg opt-in via config.regularizer.type) ---
-        reg_conf = getattr(config, 'regularizer', None)
+        # --- SIGReg config (config.sigreg) ---
         sigreg_conf = getattr(config, 'sigreg', None)
-        self.regularizer_type = getattr(reg_conf, 'type', 'sigreg') if reg_conf is not None else 'sigreg'
-        # λ: prefer config.regularizer.lejepa_lambda, fall back to config.sigreg for backward compat.
-        if reg_conf is not None and hasattr(reg_conf, 'lejepa_lambda'):
-            self.lejepa_lambda = reg_conf.lejepa_lambda
-        else:
-            self.lejepa_lambda = getattr(sigreg_conf, 'lejepa_lambda', 0.02)
-        # SIGReg params (used only by the SIGReg path; kept for the log message).
+        self.lejepa_lambda = getattr(sigreg_conf, 'lejepa_lambda', 0.02)
         self.num_slices = getattr(sigreg_conf, 'num_slices', 256)
         self.sigreg_knots = getattr(sigreg_conf, 'knots', 17)
-        # VISReg params (galaxy-best "Shape 4:1" defaults).
-        self.visreg_K = getattr(reg_conf, 'K', 4096) if reg_conf is not None else 4096
-        self.visreg_lambda_scale = getattr(reg_conf, 'lambda_scale', 0.5) if reg_conf is not None else 0.5
-        self.visreg_lambda_shape = getattr(reg_conf, 'lambda_shape', 2.0) if reg_conf is not None else 2.0
-        self.visreg_lambda_center = getattr(reg_conf, 'lambda_center', 0.5) if reg_conf is not None else 0.5
-        # Collapse fixups (defaults preserve 2S/SIGReg behavior):
-        #  - apply_to: where the regularizer reads the representation. 'projector' (default)
-        #    regularizes the projector output (same space as the invariance loss). 'backbone_cls'
-        #    regularizes the backbone [CLS] — the saved/evaluated representation — directly,
-        #    bypassing the projector's LayerNorms that mask collapse from VISReg's bounded L_scale
-        #    (L_shape is scale-invariant and cannot detect uniform collapse).
-        #  - detach_centers: stop-gradient on the invariance centroid, removing the collapse driver
-        #    (without it, collapse drives inv_loss -> 0, i.e. invariance rewards collapse).
-        self.visreg_apply_to = getattr(reg_conf, 'apply_to', 'projector') if reg_conf is not None else 'projector'
-        self.invariance_detach_centers = getattr(reg_conf, 'detach_centers', False) if reg_conf is not None else False
         
         # --- LoRA Configuration ---
         self.use_lora = getattr(config.train, 'use_lora', False)
@@ -96,28 +73,10 @@ class SSLMetaArch(nn.Module):
         if aux_conf and getattr(aux_conf, 'enable', False):
             input_dim = getattr(self.model_params, 'hidden_size', 768)
             
-            # Dynamically load the specified supervised head
-            head_type = getattr(aux_conf, 'head_type', 'organ_supervision')
-            
-            if head_type == 'organ_supervision':
-                from supervised_heads.organ_supervision import OrganSupervisionHead
-                self.aux_head = OrganSupervisionHead(config=config, input_dim=input_dim).to(self.device)
-                
-            elif head_type == 'example_supervised_head':
-                from supervised_heads.example_supervised_head import ExampleSupervisedHead
-                head_params = getattr(aux_conf, 'head_params', {})
-                task_type = head_params.get('task_type', 'classification')
-                num_classes = head_params.get('num_classes', 10)
-                hidden_dim = head_params.get('hidden_dim', 512)
-                
-                self.aux_head = ExampleSupervisedHead(
-                    config=config,
-                    input_dim=input_dim,
-                    task_type=task_type,
-                    num_classes=num_classes,
-                    hidden_dim=hidden_dim
-                ).to(self.device)
-            elif head_type == 'soft_label_supervision':
+            # Auxiliary head: TotalSegmentator / ReX soft-label coverage targets
+            head_type = getattr(aux_conf, 'head_type', 'soft_label_supervision')
+
+            if head_type == 'soft_label_supervision':
                 from supervised_heads.soft_label_supervision import SoftLabelSupervisionHead
                 self.aux_head = SoftLabelSupervisionHead(config=config, input_dim=input_dim).to(self.device)
                 
@@ -128,25 +87,11 @@ class SSLMetaArch(nn.Module):
                     type='warning'
                 )
 
-        # --- Initialize Regularizer (SIGReg or VISReg) ---
-        if self.regularizer_type == 'visreg':
-            self.regularizer = VISReg(
-                K=self.visreg_K,
-                lambda_scale=self.visreg_lambda_scale,
-                lambda_shape=self.visreg_lambda_shape,
-                lambda_center=self.visreg_lambda_center,
-            ).to(self.device)
-        else:
-            self.regularizer = SIGReg(
-                knots=self.sigreg_knots,
-                num_slices=self.num_slices
-            ).to(self.device)
-        write_to_main_log(
-            accelerator=self.accelerator,
-            result=(f"Regularizer: type={self.regularizer_type}, lambda={self.lejepa_lambda}, "
-                    f"apply_to={self.visreg_apply_to}, detach_centers={self.invariance_detach_centers}"),
-            type='info'
-        )
+        # --- Initialize Regularizer (SIGReg) ---
+        self.regularizer = SIGReg(
+            knots=self.sigreg_knots,
+            num_slices=self.num_slices
+        ).to(self.device)
          
         self.apply_interpolate = self.model_params.model_type == 'vit'
          
@@ -162,6 +107,18 @@ class SSLMetaArch(nn.Module):
         # --- Optimizer Setup ---
         wd_val = getattr(config.train, 'weight_decay', 0.04)
         params_groups = get_params_groups(self.lejepa_model)
+        self._aux_head_w0 = None
+        if self.aux_head is not None:
+            # The aux head trains with the backbone's optimizer: same LR schedule, the
+            # backbone's weight decay on its weight matrices (group 0) and none on its
+            # biases (group 1). It is not DDP-wrapped, so start every rank from rank 0's
+            # weights; forward() averages its gradients across ranks.
+            head_groups = get_params_groups(self.aux_head)
+            params_groups[0]['params'] += head_groups[0]['params']
+            params_groups[1]['params'] += head_groups[1]['params']
+            if dist.is_initialized():
+                for p in self.aux_head.parameters():
+                    dist.broadcast(p.data, src=0)
         self.optimizer = torch.optim.AdamW(params_groups, weight_decay=wd_val, eps=1e-6)
          
         # --- Accelerator Preparation ---
@@ -181,10 +138,8 @@ class SSLMetaArch(nn.Module):
         if self.accelerator.is_main_process:
             write_to_main_log(
                 accelerator=self.accelerator, 
-                result=(f"✅ LeJEPA initialized: regularizer={self.regularizer_type}, λ={self.lejepa_lambda}"
-                        + (f", M={self.num_slices}, knots={self.sigreg_knots}" if self.regularizer_type == 'sigreg'
-                           else f", K={self.visreg_K}, λ_scale={self.visreg_lambda_scale}, "
-                                f"λ_shape={self.visreg_lambda_shape}, λ_center={self.visreg_lambda_center}"))
+                result=(f"✅ LeJEPA initialized: SIGReg, λ={self.lejepa_lambda}, "
+                        f"M={self.num_slices}, knots={self.sigreg_knots}")
             )
          
             write_to_main_log(
@@ -202,6 +157,10 @@ class SSLMetaArch(nn.Module):
             initialize: Whether this is initialization step
         """
         self.optimizer.zero_grad()
+        if self.aux_head is not None and self._aux_head_w0 is None:
+            # Reference for the logged weight change: the head as this job starts
+            # (random init, or the resumed checkpoint).
+            self._aux_head_w0 = {n: p.detach().clone() for n, p in self.aux_head.named_parameters() if p.ndim > 1}
          
         # --- Scheduler Step ---
         self.early_stop_triggered, self.is_best_checkpoint = self.scheduler.step(iteration) 
@@ -220,11 +179,23 @@ class SSLMetaArch(nn.Module):
                 sys.exit(1)
  
             self.accelerator.backward(total_loss) 
+            if self.aux_head is not None:
+                self._average_aux_head_grads()
                  
             if self.clip>0.0:
                 clip_gradients(self.lejepa_model, self.clip)
+                if self.aux_head is not None:
+                    clip_gradients(self.aux_head, self.clip)
 
             self.optimizer.step() 
+
+        if self.aux_head is not None:
+            with torch.no_grad():
+                for n, p in self.aux_head.named_parameters():
+                    if n in self._aux_head_w0:
+                        w0 = self._aux_head_w0[n]
+                        # Relative change since this job's first step: proves the head trains.
+                        loss_dict[f"aux_head_dW_{n.split('.')[0]}"] = (p - w0).norm() / w0.norm()
 
         # --- Sync losses across GPUs ---
         if dist.is_initialized():
@@ -269,6 +240,19 @@ class SSLMetaArch(nn.Module):
                             f"{self.optimizer.param_groups[0]['lr']:.8f}\n")
 
         return self._format_log_string(loss_dict, iteration), loss_dict['probe_features'].detach()
+
+    def _average_aux_head_grads(self):
+        """All-reduce the aux head's gradients (mean over ranks), as DDP does for the backbone."""
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return
+        params = list(self.aux_head.parameters())
+        flat = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1) for p in params])
+        dist.all_reduce(flat)
+        flat /= dist.get_world_size()
+        offset = 0
+        for p in params:
+            p.grad = flat[offset:offset + p.numel()].view_as(p).clone()
+            offset += p.numel()
 
     '''
     def _compute_loss_loop(self, data, iteration):
@@ -441,30 +425,14 @@ class SSLMetaArch(nn.Module):
         # Target: The 'Consensus' (mean) of the 2 Global views for each image in the batch
         # global_out.mean(dim=1) -> (256, 128) | Shape: [B, D]
         centers = global_out.mean(dim=1)
-        if self.invariance_detach_centers:
-            # Stop-gradient on the centroid: without this, collapse drives inv_loss -> 0, so
-            # invariance actively rewards collapse. Detaching makes the centroid a fixed target
-            # (SimSiam-style) and removes the collapse driver.
-            centers = centers.detach()
 
         # Calculate MSE between the Target (centers) and all 8 views.
         # centers.unsqueeze(0) -> (1, 256, 128) broadcasts against proj (8, 256, 128)
         inv_loss = (centers.unsqueeze(0) - proj).square().mean()
 
-        # B) Regularizer Loss (Collapse Prevention)
-        # Default: regularize the projector output `proj` (V_total, B, D_proj) — same space as
-        # the invariance loss. 'backbone_cls' option: regularize the backbone [CLS] (the saved/
-        # evaluated representation) directly, bypassing the projector's LayerNorms which mask
-        # collapse from VISReg's bounded L_scale term. SIGReg is unbounded on collapse so it did
-        # not need this; VISReg's L_scale is capped at 1.0 and L_shape is scale-invariant, so
-        # regularizing the backbone [CLS] directly is what guarantees the saved rep stays alive.
-        if self.visreg_apply_to == 'backbone_cls':
-            global_cls = global_feat[:, :, 0, :]   # (B, V_g, D_bb)
-            local_cls = local_feat[:, :, 0, :]     # (B, V_l, D_bb)
-            reg_input = torch.cat([global_cls, local_cls], dim=1).transpose(0, 1)  # (V_total, B, D_bb)
-        else:
-            reg_input = proj
-        reg_loss = self.regularizer(x=reg_input, global_step=iteration)
+        # B) SIGReg Loss (Collapse Prevention) on the projector output `proj` (V_total, B, D_proj),
+        # the same space as the invariance loss.
+        reg_loss = self.regularizer(x=proj, global_step=iteration)
         
         # C) Total LeJEPA Loss: Weighted sum of Invariance and Regularization
         lejepa_loss = self.lejepa_lambda * reg_loss + (1 - self.lejepa_lambda) * inv_loss
@@ -553,7 +521,7 @@ class SSLMetaArch(nn.Module):
             if key not in standard_keys:
                 # Check if it's a tensor before calling .item()
                 val = value.item() if isinstance(value, torch.Tensor) else value
-                log_parts.append(f"{key}: {val:.4f}")
+                log_parts.append(f"{key}: {val:.3e}" if key.startswith("aux_head_dW") else f"{key}: {val:.4f}")
 
         # 4. Append the training state metrics
         log_parts.extend([

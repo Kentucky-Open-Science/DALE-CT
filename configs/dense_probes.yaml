@@ -1,0 +1,77 @@
+# =============================================================================
+# Slice-level and patch-level linear probes on frozen encoders (paper: Sec. 4.1.1
+# and Appendix C)
+# =============================================================================
+# 414 ReX-annotated CT-RATE validation scans, deterministic 70/10/20 patient split.
+# Labels are computed on the exact view each encoder sees (body-crop square resized
+# to 256, 252 for Finetuned DINOv2; extract_model_comparison_groundtruth.py). Slice-level
+# ([CLS]) probes use every slice; patch probes use every 4th slice (the same slices for
+# every model).
+# [CLS] probes: L2 logistic regression on standardized features, solved in float64 by
+# preconditioned L-BFGS to a gradient tolerance; lambda by patient-grouped 5-fold CV
+# on train+val (macro AUPRC of the pooled out-of-fold scores; ties to the larger
+# lambda), among the lambdas whose 5 CV fits all converged, refit on train+val along
+# the same warm-started lambda path (the refit must converge). Patch probes:
+# train-split standardization, one linear layer, BCE, AdamW over the LR grid below,
+# (LR, epoch) selected on val macro AUPRC. Test reported once.
+# Class rule: a class is evaluated if it has >= 5 distinct positive patients and a
+# negative among the rows being evaluated: the pooled train+val rows for the [CLS] lambda
+# selection, the val rows for the patch (LR, epoch) selection, the test rows for test.
+#
+#   python scripts/run_model_comparison_probes.py --config configs/dense_probes.yaml \
+#       --out-root $DALECT_OUTPUT_ROOT/dense_probes [--models KEY ...] [--consolidate]
+# =============================================================================
+
+protocol: dense_v5
+
+# Rows of the table, in order (keys of utils/hf_backbone_loader.py BACKBONE_SPECS).
+models:
+  - dinov2_ct
+  - dale_ct_u
+  - dale_ct_g1
+  - dale_ct_g2
+  - dale_ct_d1
+  - dale_ct_d2
+display_names:
+  dinov2_ct: Finetuned DINOv2
+  dale_ct_u: DALE-CT-U
+  dale_ct_g1: DALE-CT-G1
+  dale_ct_g2: DALE-CT-G2
+  dale_ct_d1: DALE-CT-D1
+  dale_ct_d2: DALE-CT-D2
+
+# Feature files read in parallel when loading a model.
+load_threads: 2
+
+# Relative to --out-root.
+paths:
+  groundtruth: groundtruth
+  embeddings: features
+  method: cropped_256
+  probes: probes_{task}
+  table: table
+
+# Training targets; evaluation is binary presence (coverage > 0) for both tasks.
+tasks:
+  rex:
+    train_target: presence     # 14 finding categories, binary masks
+  totalseg:
+    train_target: coverage     # 117 TotalSegmentator v2 classes, area fractions
+
+probe:
+  min_positive_patients: 5     # per class, in the evaluated rows (CV: train+val; patch selection: val; test)
+  seed: 42                     # SGD (patch) probes
+  learning_rates: [1.0e-5, 3.0e-5, 1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2, 3.0e-2]
+  plateau_check_factor: 2      # retrain the selected LR for 2x the epochs
+  cls:
+    method: l2_cv
+    lambdas: [1.0e-6, 3.0e-6, 1.0e-5, 3.0e-5, 1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3,
+              1.0e-2, 3.0e-2, 0.1, 0.3, 1.0, 3.0, 10.0]
+    folds: 5
+    fold_seed: 0
+    grad_tol: 1.0e-7           # converged: max |gradient| <= grad_tol (float64, original W and b)
+    max_iter: 20000            # per fit; a lambda with an unconverged CV fit is not a candidate
+  patch:
+    method: sgd
+    epochs: 12
+    batch_size: 4096

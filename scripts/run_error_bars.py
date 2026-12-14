@@ -12,12 +12,14 @@ Modes
   variance  Stage 2: train ONE fixed config under --seed, eval on test,
             bootstrap (shared indices), write per_run/<model>_<arm>_seed<s>.json.
             For task=ctrate also writes the probe + thresholds for the frozen arm.
-  frozen    Stage 2: apply the CT-RATE-huggingface-downloads-trained probe (this seed) to RAD test via
+  frozen    Stage 2: apply the CT-RATE-trained probe (this seed) to RAD test via
             the 18→16 mapping, bootstrap, write per_run/<model>_rad_frozen_seed<s>.json.
   aggregate Stage 3: read per_run/*.json, write seed mean±std + bootstrap CIs to
             aggregate/<model>_<arm>.json + aggregate/all_metadata.json.
+            --only <models>: re-aggregate just those models and keep the others' files
+            (checked against their per_run records); all_metadata.json as in a full run.
 
-See configs/error_bars.yaml; protocol documentation lives in the
+See configs/linear_probes.yaml; protocol documentation lives in the
 chest-ct-foundation-model-benchmark repository.
 """
 import os
@@ -51,23 +53,23 @@ METRIC_KEYS = ["auroc", "auprc", "f1", "ba"]
 MACRO_MAP = {"auroc": "macro_auc", "auprc": "macro_auprc", "f1": "macro_f1", "ba": "macro_ba"}
 
 EXCLUSION_RULE = ("len(np.unique(y_true[:, i])) < 2 -> class zeroed and excluded "
-                  "from macro F1/BA (lineage-1 rule, via compute_metrics)")
+                  "from macro F1/BA (as in compute_metrics)")
 DISCLOSURE = ("Configuration (LR, pooling) selected on the single-seed (seed-42) "
               "validation split; variance reported over 5 seeds of that fixed "
               "config, with per-class F1 thresholds re-optimized on validation "
               "per seed.")
-BASELINE_CAVEAT = ("3D baselines (COLIPRI et al.) are taken from their papers as "
-                   "point estimates with no per-scan predictions, so comparisons "
-                   "are 'our CI vs. their point estimate', not paired.")
+BASELINE_CAVEAT = ("Every model, baselines included, is probed with this protocol on the "
+                   "same splits and bootstrap resamples; paired differences come from "
+                   "scripts/paired_bootstrap_deltas.py.")
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 def load_config(path):
-    import yaml
-    with open(path, "r") as f:
-        return yaml.safe_load(f)
+    # OmegaConf resolves the ${oc.env:...} path placeholders of the config.
+    from omegaconf import OmegaConf
+    return OmegaConf.to_container(OmegaConf.load(path), resolve=True)
 
 
 def json_default(o):
@@ -200,7 +202,7 @@ def run_inference(model, loader, device):
 # Config / dataset wiring
 # --------------------------------------------------------------------------- #
 def label_names_for(config, task):
-    """EVAL label space = columns in y_true. ctrate -> 18 CT-RATE-huggingface-downloads classes; both
+    """EVAL label space = columns in y_true. ctrate -> 18 CT-RATE classes; both
     RAD arms -> 16 RAD-ChestCT classes (frozen evals on the 16 mapped classes
     even though the probe outputs 18)."""
     if task == "ctrate":
@@ -209,7 +211,7 @@ def label_names_for(config, task):
 
 
 def num_classes_for(config, task):
-    """MODEL output space. ctrate + rad_frozen -> 18 (CT-RATE-huggingface-downloads probe); rad_retrained -> 16."""
+    """MODEL output space. ctrate + rad_frozen -> 18 (CT-RATE probe); rad_retrained -> 16."""
     if task in ("ctrate", "rad_frozen"):
         return len(config["experiment"]["ct_rate_classes"])
     return len(config["experiment"]["rad_chestct_classes"])
@@ -227,7 +229,7 @@ def build_config_for_task(config, task, model_key=None):
     cfg = copy.deepcopy(config)
     exp = cfg["experiment"]
     exp["num_classes"] = num_classes_for(config, task)
-    exp["seed"] = exp["split_seed"]  # CT-RATE-huggingface-downloads val draw sees the same patients every seed
+    exp["seed"] = exp["split_seed"]  # CT-RATE val draw sees the same patients every seed
     if model_key is not None:
         exp["input_dim"] = config["models"][model_key].get("input_dim", exp["input_dim"])
     return cfg
@@ -236,7 +238,7 @@ def build_config_for_task(config, task, model_key=None):
 def build_datasets(config, model_key, task):
     """Route to dataloader_embeddings.create_datasets with this model's paths.
     RAD arms both use dataset_type=rad_chestct so the RAD test set is identical
-    (and the v628 frozen 0-volume crash is avoided)."""
+    for the frozen and retrained probes."""
     cfg = copy.deepcopy(config)
     mp = config["models"][model_key]
     base = dict(config["data"])
@@ -393,18 +395,18 @@ def run_variance(config, model_key, task, seed, device):
 
 
 # --------------------------------------------------------------------------- #
-# Stage 2: frozen (apply CT-RATE-huggingface-downloads probe to RAD via 18->16 mapping)
+# Stage 2: frozen (apply CT-RATE probe to RAD via 18->16 mapping)
 # --------------------------------------------------------------------------- #
 def run_frozen(config, model_key, seed, device):
     op = out_paths(config)
     sel_ctrate = _read_json(os.path.join(op["selected_configs"], f"{model_key}_ctrate.json"))
     rad_names = label_names_for(config, "rad_frozen")
-    cfg = build_config_for_task(config, "rad_frozen", model_key)  # num_classes=18 (CT-RATE-huggingface-downloads probe)
+    cfg = build_config_for_task(config, "rad_frozen", model_key)  # num_classes=18 (CT-RATE probe)
 
     probe_path = os.path.join(op["probes"], f"{model_key}_ctrate_seed{seed}.pth")
     thresh_path = os.path.join(op["probes"], f"{model_key}_ctrate_seed{seed}_thresholds.npy")
     if not os.path.exists(probe_path) or not os.path.exists(thresh_path):
-        raise FileNotFoundError(f"Frozen arm needs CT-RATE-huggingface-downloads probe for {model_key} seed{seed}: "
+        raise FileNotFoundError(f"Frozen arm needs CT-RATE probe for {model_key} seed{seed}: "
                                 f"{probe_path} / {thresh_path}")
 
     model = build_prober(input_dim=cfg["experiment"]["input_dim"],
@@ -475,7 +477,11 @@ def _read_json(path):
 # --------------------------------------------------------------------------- #
 # Stage 3: aggregate
 # --------------------------------------------------------------------------- #
-def run_aggregate(config):
+def run_aggregate(config, only=None):
+    """only: re-aggregate just these models. Nearly all the time goes to the mean-across-seeds
+    bootstrap (n_resamples x n_seeds compute_metrics calls per model and arm). Every other
+    model's aggregate file is kept, after _check_kept_aggregates; all_metadata.json is still
+    written from every model's per_run records, so the files match a full run."""
     op = out_paths(config)
     ensure_dir(op["aggregate"])
     bs = config["bootstrap"]
@@ -488,10 +494,15 @@ def run_aggregate(config):
     if not runs:
         print("⚠️  no per_run JSONs found; nothing to aggregate.")
         return
+    if only is not None:
+        _check_kept_aggregates(config, op, runs, only)
 
     n_test_by_taskarm = {}  # (model, arm) -> n_test for alignment report
     for (model, arm), recs in sorted(runs.items()):
         recs.sort(key=lambda r: r["seed"])
+        if only is not None and model not in only:  # kept file; still in all_metadata.json
+            n_test_by_taskarm[(model, arm)] = recs[0]["n_test"]
+            continue
         names = recs[0]["label_names"]
         n_seeds = len(recs)
 
@@ -542,6 +553,42 @@ def run_aggregate(config):
     _write_all_metadata(config, runs, n_test_by_taskarm)
 
 
+def _check_kept_aggregates(config, op, runs, only):
+    """aggregate --only: every model in `only` has per_run records, and every other (model, arm)
+    already has an aggregate file that a full run would rewrite unchanged: same seeds, per-seed
+    metrics and per-run CIs as its per_run records now, same metadata block, CI percentiles as
+    the last aggregate run (all_metadata.json), and a mean-across-seeds CI exactly when every
+    companion .npz exists. The CI itself is not recomputed. Exits, listing them, if any does not."""
+    unknown = sorted(set(only) - {model for model, _ in runs})
+    if unknown:
+        sys.exit(f"aggregate --only: no per_run results for {unknown}")
+    meta = os.path.join(op["aggregate"], "all_metadata.json")
+    same_pct = os.path.exists(meta) and _read_json(meta).get("ci_percentiles") == config["bootstrap"]["ci_percentiles"]
+    stale = []
+    for (model, arm), recs in sorted(runs.items()):
+        if model in only:
+            continue
+        recs = sorted(recs, key=lambda r: r["seed"])
+        path = os.path.join(op["aggregate"], f"{model}_{arm}.json")
+        have = _read_json(path) if os.path.exists(path) else {}
+        want = {"seeds": [r["seed"] for r in recs], "n_seeds": len(recs),
+                "per_seed": [{"seed": r["seed"], "macro": r["macro"], "per_class": r["per_class"],
+                              "bootstrap_ci": r["bootstrap"]} for r in recs],
+                "label_names": recs[0]["label_names"],
+                "metadata": _metadata_block(config, model, arm, recs[0]["n_test"])}
+        all_npz = all(os.path.exists(os.path.join(op["per_run"], r["companion_npz"])) for r in recs)
+        has_ci = (have.get("bootstrap_ci_mean_across_seeds") or {}).get("macro") is not None
+        if not have or not same_pct or has_ci != all_npz or any(
+                json.dumps(have.get(k), sort_keys=True) != json.dumps(v, sort_keys=True, default=json_default)
+                for k, v in want.items()):
+            stale.append(f"{model}/{arm}")
+    if stale:
+        sys.exit(f"aggregate --only: these aggregate files are missing or out of date: {stale}. "
+                 f"Add their models to --only, or run the full aggregate.")
+    print(f"aggregate --only {' '.join(sorted(only))}: keeping the files of "
+          f"{sum(model not in only for model, _ in runs)} other model/arm pairs (checked)")
+
+
 def _metadata_block(config, model, arm, n_test):
     bs = config["bootstrap"]
     return {
@@ -570,7 +617,7 @@ def _write_all_metadata(config, runs, n_test_by_taskarm):
     for task, m in by_task.items():
         vals = set(m.values())
         alignment[task] = {"n_test_per_model": m, "aligned": len(vals) == 1,
-                           "note": "RAD arms share the RAD test set; CT-RATE-huggingface-downloads shares the valid set."}
+                           "note": "RAD arms share the RAD test set; CT-RATE shares the valid set."}
 
     meta = {
         "models": config["models"],
@@ -602,12 +649,16 @@ def _write_all_metadata(config, runs, n_test_by_taskarm):
 # --------------------------------------------------------------------------- #
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, default="configs/error_bars.yaml")
+    parser.add_argument("--config", type=str, default="configs/linear_probes.yaml")
     parser.add_argument("--mode", type=str, default=None,
                         choices=["select", "variance", "frozen", "aggregate"])
     parser.add_argument("--task", type=str, default=None, choices=["ctrate", "rad_retrained"])
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--only", type=str, nargs="+", default=None,
+                        help="aggregate: re-aggregate only these models (space- or comma-separated "
+                             "keys); keep the other models' files after checking them against "
+                             "their per_run records (see _check_kept_aggregates)")
     args = parser.parse_args()
 
     if not args.mode:
@@ -632,7 +683,8 @@ def main():
         run_frozen(config, args.model, args.seed, device)
 
     elif args.mode == "aggregate":
-        run_aggregate(config)
+        only = None if args.only is None else {m for a in args.only for m in a.split(",") if m}
+        run_aggregate(config, only=only)
 
 
 if __name__ == "__main__":

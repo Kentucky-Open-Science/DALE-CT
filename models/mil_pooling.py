@@ -33,16 +33,15 @@ Schemes:
                           PPEG of the original TransMIL is dropped (mismatched to a
                           1D slice sequence); 1D sinusoidal PE replaces it.
 
-torchmil + einops are pip-installed (no deps) to /project/.../vendor_pkgs on the
-DGX and put on PYTHONPATH by the sbatch wrapper; the lejepa container supplies
-torch/numpy/scipy. See CLAUDE.md / memory for the vendoring rationale.
+These schemes need torchmil and einops, which are not in requirements.txt: the
+paper's probes use average, max and learned-attention pooling (ColipriProber).
 """
 import math
 
 import torch
 import torch.nn as nn
 
-# torchmil lives in vendor_pkgs (on PYTHONPATH in the container). Import lazily
+# torchmil is optional. Import lazily
 # so the module can still be imported (and unit-tested for the non-torchmil
 # helpers) on machines without torchmil; only MILProber construction needs it.
 _TORCHMIL = None

@@ -1,0 +1,140 @@
+# =============================================================================
+# Scan-level linear probes on frozen encoders (paper: Sec. 3.5 and Appendix C)
+# =============================================================================
+# Probe selection, probe seeds, bootstrap CIs and the RAD-ChestCT transfer for the
+# five DALE-CT models and the three baselines of the paired comparisons, on the
+# CT-RATE linear-probe split (4,705 train / 237 val / 992 test scans) and RAD-ChestCT
+# (its own 2,286 / 984 / 360 split, from the trn/val/tst prefixes of rad_labels.csv).
+#
+# Each ctrate_train / ctrate_valid / rad entry is a directory of per-scan embedding
+# files; the probe dataloader uses every file in it, so each must hold exactly the
+# scans of its split (README.md). ctrate_train holds the 4,942 train + val scans: the
+# val scans are those whose patients fall in a 1,000-patient draw (np.random.seed
+# split_seed) over the patients of train_label_path, which must therefore be the FULL
+# CT-RATE training label file in its released order. ctrate_valid holds the 992 test
+# scans. The DALE-CT directories are written by scripts/ctrate_generate_embeddings.py
+# with configs/embeddings/*.yaml. The baseline
+# embeddings (Finetuned DINOv2, Curia-2, COLIPRI-CRM) are made with the benchmark
+# repository (https://github.com/Kentucky-Open-Science/chest-ct-foundation-model-benchmark).
+# Bootstrap indices (ctrate_seed, rad_seed) are shared by every model, so
+# scripts/paired_bootstrap_deltas.py can pair them.
+#
+#   python scripts/run_error_bars.py --config configs/linear_probes.yaml --mode <stage> ...
+# =============================================================================
+
+data:
+  train_label_path: ${oc.env:DALECT_DATA_ROOT,./datasets}/train_predicted_labels.csv
+  val_label_path:   ${oc.env:DALECT_DATA_ROOT,./datasets}/valid_predicted_labels.csv
+  rad_label_path:   ${oc.env:DALECT_DATA_ROOT,./datasets}/RAD-ChestCT/rad_labels.csv
+  only_global: false
+
+models:
+  dale_ct_u:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_u/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_u/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_u/rad
+  dale_ct_g1:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g1/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g1/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g1/rad
+  dale_ct_g2:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g2/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g2/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_g2/rad
+  dale_ct_d1:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d1/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d1/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d1/rad
+  dale_ct_d2:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d2/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d2/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dale_ct_d2/rad
+
+  # --- Baselines of the paired comparisons (embeddings from the benchmark repository) ---
+  dinov2_finetuned:
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dinov2_finetuned/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dinov2_finetuned/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/dinov2_finetuned/rad
+  curia_2:
+    input_dim: 768
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/curia_2/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/curia_2/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/curia_2/rad
+  colipri:
+    input_dim: 864
+    ctrate_train: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/colipri/ctrate_train
+    ctrate_valid: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/colipri/ctrate_valid
+    rad:          ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/features/colipri/rad
+
+experiment:
+  split_seed: 42
+  total_steps: 15000
+  eval_freq: 2500
+  batch_size: 16
+  num_workers: 0
+  num_cache_workers: 8
+  input_dim: 1024
+  num_classes: 18
+  pooling_mode: "embedding"
+  pooling_schemes:
+    - "average"
+    - "max"
+    - "learned_attention"
+  learning_rates:
+    - 0.3
+    - 0.1
+    - 0.03
+    - 0.01
+    - 0.003
+    - 0.001
+  seeds: [0, 1, 2, 3, 4]
+  ct_rate_classes:
+    - "Medical material"
+    - "Arterial wall calcification"
+    - "Cardiomegaly"
+    - "Pericardial effusion"
+    - "Coronary artery wall calcification"
+    - "Hiatal hernia"
+    - "Lymphadenopathy"
+    - "Emphysema"
+    - "Atelectasis"
+    - "Lung nodule"
+    - "Lung opacity"
+    - "Pulmonary fibrotic sequela"
+    - "Pleural effusion"
+    - "Mosaic attenuation pattern"
+    - "Peribronchial thickening"
+    - "Consolidation"
+    - "Bronchiectasis"
+    - "Interlobular septal thickening"
+  rad_chestct_classes:
+    - "Calcification"
+    - "Cardiomegaly"
+    - "Pericardial effusion"
+    - "Hiatal hernia"
+    - "Emphysema"
+    - "Atelectasis"
+    - "Lung nodule"
+    - "Lung opacity"
+    - "Pulmonary fibrotic sequela"
+    - "Pleural effusion"
+    - "Peribronchial thickening"
+    - "Consolidation"
+    - "Bronchiectasis"
+    - "Interlobular septal thickening"
+    - "Lymphadenopathy"
+    - "Medical material"
+
+bootstrap:
+  n_resamples: 2000
+  ctrate_seed: 2024
+  rad_seed: 2025
+  ci_percentiles: [2.5, 97.5]
+  sample_round_dp: 6
+
+output:
+  root: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/linear_probes
+  selected_configs: selected_configs
+  per_run: per_run
+  probes: probes
+  aggregate: aggregate

@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Build CT-RATE_train_hu/*.npy for the 4,942 fair-train volumes.
+"""Build CT-RATE_train_hu/*.npy for the 4,942 training scans of the linear-probe split.
 
-Replicates Process-CT-Data/1_preprocessing/preprocess_val.py EXACTLY (the script
-that built CT-RATE_valid_hu), so the train .npy are byte-for-format-compatible
-with the valid .npy the e2e trainer/evaluator already consumes:
+Uses the same conversion as CT-RATE_valid_hu, so the train .npy have the same format
+as the valid .npy:
 
     raw = nib.load(nifti).get_fdata(dtype=float32)        # (H,W,Z); header scl_* are nan
     hu  = (raw * RescaleSlope) + RescaleIntercept          # per-volume, from train_metadata.csv
     hu  = hu.transpose(2, 0, 1).astype(float16)            # (Z,H,W), float16
     np.save(out, hu)                                       # NO clip, NO resample, NO reorient
 
-Only the 4,942 manifest_train.txt volumes are converted (not all 47,149). The
+Only the volumes listed in --manifest are converted (not all 47,149). The
 per-volume RescaleIntercept is NOT uniform (-1024 for 74%, -8192 for 26%), so
 the metadata CSV is mandatory - hardcoding -1024 would corrupt 1,300 volumes.
 
@@ -20,7 +19,9 @@ Self-test: before the bulk run, converts 2 sentinel volumes (one inter=-1024,
 one inter=-8192), logs raw+HU ranges, asserts finite/float16/3D, and aborts
 otherwise. Run with --self-test-only to just inspect.
 
-Runs IN-CONTAINER: paths are /app/project/... (mount is /project:/app/project).
+--manifest: one volume name per line. For the probe split of this paper, write it from
+the benchmark repository's splits/dale_ct_jmi.csv with
+scripts/build_probe_split.py --manifest-out.
 """
 import os
 import sys
@@ -31,11 +32,6 @@ import multiprocessing as mp
 import numpy as np
 import nibabel as nib
 from tqdm import tqdm
-
-DEFAULT_MANIFEST = '/app/project/ibi-staff/CT-JEPA/features/ctrate_fair_subset/manifest_train.txt'
-DEFAULT_META     = '/app/data/CT-RATE/dataset/metadata/train_metadata.csv'
-DEFAULT_RAW_ROOT = '/app/data/CT-RATE/dataset/train_valid/train'
-DEFAULT_OUT_DIR  = '/app/project/ibi-staff/CT-JEPA/Process_CT-RATE/dataset/CT-RATE_train_hu'
 
 # Sentinels for the self-test (one of each intercept, confirmed present in manifest).
 SENTINELS = ['train_10008_a_1', 'train_10001_a_1']  # inter=-1024, inter=-8192
@@ -115,10 +111,10 @@ def self_test(meta, raw_root, out_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--manifest', default=DEFAULT_MANIFEST)
-    ap.add_argument('--metadata', default=DEFAULT_META)
-    ap.add_argument('--raw-root', default=DEFAULT_RAW_ROOT)
-    ap.add_argument('--out-dir', default=DEFAULT_OUT_DIR)
+    ap.add_argument('--manifest', required=True, help='volume names, one per line')
+    ap.add_argument('--metadata', required=True, help='CT-RATE train_metadata.csv')
+    ap.add_argument('--raw-root', required=True, help='CT-RATE train NIfTI root (train_<pid>/train_<pid>_<scan>/)')
+    ap.add_argument('--out-dir', required=True, help='output directory, e.g. $DALECT_DATA_ROOT/CT-RATE_train_hu')
     ap.add_argument('--num-workers', type=int, default=16)
     ap.add_argument('--self-test-only', action='store_true')
     args = ap.parse_args()

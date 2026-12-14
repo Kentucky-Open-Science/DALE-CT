@@ -1,0 +1,64 @@
+# =============================================================================
+# Dense probe features: DALE-CT-D2 (ViT-L/16, timm)
+# =============================================================================
+# [CLS] token of every slice and patch tokens of every 4th slice of the 414
+# ReX-annotated CT-RATE validation scans, body-cropped and resized to 256x256
+# (a 16x16 token grid). Weights: the Hugging Face repo in utils/hf_backbone_loader.py
+# (BACKBONE_SPECS["dale_ct_d2"]); the model block below only documents them.
+#
+#   python scripts/ctrate_generate_embeddings_model_comparison.py \
+#       --config configs/model_comparison/dale_ct_d2.yaml --model_key dale_ct_d2 \
+#       --output-root $DALECT_OUTPUT_ROOT/dense_probes/features \
+#       --volume-list $DALECT_OUTPUT_ROOT/dense_probes/groundtruth/volume_names.json \
+#       --patch-slice-step 4
+# =============================================================================
+
+model_key: dale_ct_d2
+
+model:
+  repo_id: "evn13/DALE-CT-D2"
+  backbone_type: "timm"
+  patch_size: 16
+  native_img_size: 512
+  in_chans: 1
+  embed_dim: 1024
+  num_register_tokens: 0
+
+dataset:
+  clip_min: -997.0
+  clip_max: 888.0
+  mean_hu: -142.39
+  std_hu: 360.97
+  num_channels: 1
+
+validation:
+  dataset_format: "npy"
+  data_dir: ${oc.env:DALECT_DATA_ROOT,./datasets}/CT-RATE_valid_hu/
+  label_csv: null
+  num_workers: 8
+
+# Written by scripts/extract_model_comparison_groundtruth.py (--volume-list overrides it).
+volume_list: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/dense_probes/groundtruth/volume_names.json
+
+# Body-cropped square box, resized to 256x256 (patch-aligned for patch size 16).
+methods:
+  cropped_256:
+    enabled: true
+    crop: true
+    resize_target: 256
+    extract_patches: true
+    description: "Body-cropped square box, resized to 256x256, CLS + patch tokens"
+
+output_folders:
+  main_output: ${oc.env:DALECT_OUTPUT_ROOT,./outputs}/dense_probes/features/   # --output-root overrides it
+
+# --- Required by the config loader; not used here ---
+distribution:
+  type: "ddp"
+projector:
+  proj_dim: 128
+  proj_hidden_dim: 2048
+lora_config:
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.1

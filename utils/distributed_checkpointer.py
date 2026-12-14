@@ -3,6 +3,7 @@ import shutil
 import logging
 import re
 import random
+import stat
 from typing import Optional, Tuple
 import numpy as np
 import torch
@@ -10,6 +11,25 @@ import torch.distributed as dist
 from accelerate.state import DistributedType
 
 from utils.logger_utils import write_to_main_log
+
+
+def _exists(path):
+    """os.path.exists, except that only "not found" means absent. os.path.exists and isdir
+    return False on any OSError (ESTALE, EIO, an NFS timeout): in an outage every rank would
+    find no checkpoint and resume would restart from iteration 0. Other errors raise."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _isdir(path):
+    """os.path.isdir under the same rule as _exists."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 class DistributedCheckpointManager: 
@@ -147,9 +167,9 @@ class DistributedCheckpointManager:
         
         # Basic files must exist
         basic_files_exist = (
-            os.path.exists(model_file) and 
-            os.path.exists(optimizer_file) and
-            os.path.exists(app_state_file)
+            _exists(model_file) and 
+            _exists(optimizer_file) and
+            _exists(app_state_file)
         )
         
         return basic_files_exist
@@ -163,15 +183,16 @@ class DistributedCheckpointManager:
         latest_iter = -1
         latest_ckpt_dir = None
 
-        if not os.path.isdir(self.rank_save_dir):
-            return None, -1
-
         try:
+            # No directory: a fresh start. Any other error stops resume (below), on every rank.
+            if not _isdir(self.rank_save_dir):
+                return None, -1
+
             for dname in os.listdir(self.rank_save_dir):
                 full_path = os.path.join(self.rank_save_dir, dname)
                 
                 # Check if it's a directory and follows our naming pattern
-                if os.path.isdir(full_path) and dname.startswith("iter_"):
+                if dname.startswith("iter_") and _isdir(full_path):
                     # Extract iteration number directly from directory name
                     iter_num = self._extract_iteration_from_dirname(dname)
                     
@@ -188,8 +209,9 @@ class DistributedCheckpointManager:
                             type='warning'
                         )
         except Exception as e:
-            write_to_main_log(accelerator=self.accelerator, result=f"[Rank {self.rank}] Error finding latest checkpoint directory: {e}", type='error')
-            return None, -1
+            write_to_main_log(accelerator=self.accelerator, result=f"[Rank {self.rank}] Error finding latest checkpoint directory: {e}", type='error', check_main_process=False)
+            # Whether a checkpoint exists is unknown: stop rather than restart from scratch.
+            raise RuntimeError(f"[Rank {self.rank}] Cannot list checkpoints in {self.rank_save_dir}: {e}") from e
 
         return latest_ckpt_dir, latest_iter
 
@@ -201,12 +223,19 @@ class DistributedCheckpointManager:
         Returns the loaded iteration number, or -1 if no checkpoint was found
         """
         # Each process finds the latest checkpoint in its directory
-        load_dir, loaded_iteration = self._find_latest_checkpoint_dir()
+        try:
+            load_dir, loaded_iteration = self._find_latest_checkpoint_dir()
+            list_error = 0
+        except RuntimeError:  # logged there; whether a checkpoint exists is unknown
+            load_dir, loaded_iteration, list_error = None, -1, 1
         
-        # In both cases, we need all processes to agree on the iteration
-        iter_tensor = torch.tensor([loaded_iteration], dtype=torch.long, device=self.accelerator.device)
+        # In both cases, we need all processes to agree on the iteration (and on any listing error)
+        iter_tensor = torch.tensor([loaded_iteration, list_error], dtype=torch.long, device=self.accelerator.device)
         dist.all_reduce(iter_tensor, op=dist.ReduceOp.MAX)  # Use max to find highest iteration across all ranks
-        loaded_iteration = iter_tensor.item()
+        loaded_iteration = int(iter_tensor[0].item())
+        if iter_tensor[1].item():
+            raise RuntimeError(f"[Rank {self.rank}] Checkpoints could not be listed on every rank "
+                               f"({self.rank_save_dir}). Not restarting from scratch: resubmit once the directory is readable.")
         
         # If we found a checkpoint
         if loaded_iteration >= 0:
@@ -217,18 +246,13 @@ class DistributedCheckpointManager:
                 # For FSDP, each rank has its own directory
                 load_dir = os.path.join(self.rank_save_dir, f"iter_{loaded_iteration}")
             
-            # Check if the checkpoint exists and is valid
-            if not os.path.exists(load_dir) or not self._is_valid_checkpoint_dir(load_dir):
-                write_to_main_log(
-                    accelerator=self.accelerator, 
-                    result=f"[Rank {self.rank}] Warning: No valid checkpoint found for iteration {loaded_iteration}. This may cause state inconsistency.", 
-                    type='warning'
-                )
-                return loaded_iteration
-            
+            # A checkpoint exists: every rank must load it, or the job stops (below).
+            load_error = None
             write_to_main_log(accelerator=self.accelerator, result=f"[Rank {self.rank}] Loading checkpoint from {load_dir}...")
 
             try: 
+                if not os.path.exists(load_dir) or not self._is_valid_checkpoint_dir(load_dir):
+                    raise FileNotFoundError(f"no complete checkpoint (model.pt, optimizer.pt, app_state.pt) in {load_dir}")
                 # Load model state dict
                 unwrapped_model = self.accelerator.unwrap_model(self.model)
                 model_path = os.path.join(load_dir, "model.pt")
@@ -288,11 +312,7 @@ class DistributedCheckpointManager:
                 loaded_iteration_check = app_state.get("iteration", -1)
                 
                 if loaded_iteration_check != loaded_iteration:
-                    write_to_main_log(
-                        accelerator=self.accelerator, 
-                        result=f"[Rank {self.rank}] Loaded iteration mismatch! Expected {loaded_iteration}, got {loaded_iteration_check} from app_state.", 
-                        type='warning'
-                    )
+                    raise RuntimeError(f"Loaded iteration mismatch! Expected {loaded_iteration}, got {loaded_iteration_check} from app_state.")
                 else:
                     write_to_main_log(
                         accelerator=self.accelerator, 
@@ -302,9 +322,18 @@ class DistributedCheckpointManager:
                 write_to_main_log(
                     accelerator=self.accelerator, 
                     result=f"[Rank {self.rank}] Failed to load checkpoint from {load_dir}: {e}", 
-                    type='error'
+                    type='error', check_main_process=False
                 )
-                # Don't change loaded_iteration here, as we need to keep all ranks in sync
+                load_error = e
+
+            # All ranks agree before anyone continues: training on from iteration N with fresh or
+            # partly loaded weights would be a silent restart, so a failure on any rank stops all.
+            ok = torch.tensor([0 if load_error is not None else 1], dtype=torch.long, device=self.accelerator.device)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            if ok.item() == 0:
+                raise RuntimeError(
+                    f"[Rank {self.rank}] Checkpoint {load_dir} exists but did not load on every rank "
+                    f"(this rank: {load_error!r}). Not restarting from scratch: fix or move the checkpoint, then resubmit.")
  
 
         self.accelerator.wait_for_everyone()
