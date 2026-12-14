@@ -9,8 +9,8 @@ CT-RATE training split with the self-supervised objective
 [LeJEPA](https://arxiv.org/abs/2511.08544). The five models were trained once
 each under identical settings. Starting from unguided crops, each model adds one
 use of annotations: anatomy-guided crops (TotalSegmentator masks),
-abnormality-guided sampling (ReXGroundingCT masks), dense anatomy targets, then
-dense abnormality targets.
+abnormality-guided sampling (ReXGroundingCT masks), dense anatomy supervision, then
+dense abnormality supervision.
 
 The evaluation harness for all encoders in the paper (model loaders, the
 patient-disjoint splits, the RAD-ChestCT label mapping, the linear-probe
@@ -27,8 +27,8 @@ patch-level probes.
 | [DALE-CT-U](https://huggingface.co/evn13/DALE-CT-U) | None | `configs/pretrain/dale_ct_u.yaml` |
 | [DALE-CT-G1](https://huggingface.co/evn13/DALE-CT-G1) | Anatomy-guided crops | `configs/pretrain/dale_ct_g1.yaml` |
 | [DALE-CT-G2](https://huggingface.co/evn13/DALE-CT-G2) | Anatomy- and abnormality-guided sampling | `configs/pretrain/dale_ct_g2.yaml` |
-| [DALE-CT-D1](https://huggingface.co/evn13/DALE-CT-D1) | Guided sampling and dense anatomy targets | `configs/pretrain/dale_ct_d1.yaml` |
-| [DALE-CT-D2](https://huggingface.co/evn13/DALE-CT-D2) | Guided sampling, dense anatomy targets, and dense abnormality targets | `configs/pretrain/dale_ct_d2.yaml` |
+| [DALE-CT-D1](https://huggingface.co/evn13/DALE-CT-D1) | Label-guided sampling and dense anatomy supervision | `configs/pretrain/dale_ct_d1.yaml` |
+| [DALE-CT-D2](https://huggingface.co/evn13/DALE-CT-D2) | Label-guided sampling, dense anatomy supervision, and dense abnormality supervision | `configs/pretrain/dale_ct_d2.yaml` |
 
 The weights are on the Hugging Face Hub under CC-BY-NC-SA-4.0 and load with
 `timm`:
@@ -154,8 +154,8 @@ iterations, the others every 1,000):
 | DALE-CT-U | `none` | 0 | off |
 | DALE-CT-G1 | `ts` | 0 | off |
 | DALE-CT-G2 | `ts_rex` | 22 | off |
-| DALE-CT-D1 | `ts_rex` | 22 | TotalSegmentator targets, `aux_weight` 0.05 |
-| DALE-CT-D2 | `ts_rex` | 22 | TotalSegmentator and ReX targets, `aux_weight` 0.1 |
+| DALE-CT-D1 | `ts_rex` | 22 | dense TotalSegmentator supervision, `aux_weight` 0.05 |
+| DALE-CT-D2 | `ts_rex` | 22 | dense TotalSegmentator and ReX supervision, `aux_weight` 0.1 |
 
 ## Evaluation
 
@@ -212,7 +212,7 @@ as released, not a subset. RAD-ChestCT uses its own 2,286 / 984 / 360 split
    M=dale_ct_d2
    # probe selection: grid over learning rate and pooling, one seed
    python scripts/run_error_bars.py --config $CFG --mode select --task ctrate --model $M
-   python scripts/run_error_bars.py --config $CFG --mode select --task rad_retrained --model $M
+   python scripts/run_error_bars.py --config $CFG --mode select --task rad_retrained --model $M   # refit probe
    # the selected probe under probe seeds 0-4, test metrics and bootstrap intervals
    for s in 0 1 2 3 4; do
      python scripts/run_error_bars.py --config $CFG --mode variance --task ctrate --model $M --seed $s

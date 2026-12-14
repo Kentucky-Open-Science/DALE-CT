@@ -238,7 +238,7 @@ def build_config_for_task(config, task, model_key=None):
 def build_datasets(config, model_key, task):
     """Route to dataloader_embeddings.create_datasets with this model's paths.
     RAD arms both use dataset_type=rad_chestct so the RAD test set is identical
-    for the frozen and retrained probes."""
+    for the direct-transfer and refit probes."""
     cfg = copy.deepcopy(config)
     mp = config["models"][model_key]
     base = dict(config["data"])

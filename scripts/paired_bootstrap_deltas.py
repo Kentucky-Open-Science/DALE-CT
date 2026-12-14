@@ -22,7 +22,7 @@ with the interval stored in per_run/*.json (CT-RATE) before any delta is used.
     python scripts/paired_bootstrap_deltas.py --pairs added --per-run <per_run dir> --out <json>
 
 --pairs planned (default): the fifteen planned comparisons of each task (in-domain
-CT-RATE, RAD-ChestCT direct transfer, RAD-ChestCT retrained classifier): each model
+CT-RATE, RAD-ChestCT direct transfer, RAD-ChestCT refit probe): each model
 minus the model before it (four), DALE-CT-G2 and DALE-CT-D2 each minus DALE-CT-U, and
 DALE-CT-G2, -D1 and -D2 each minus Curia-2, COLIPRI-CRM and Finetuned DINOv2. Each task
 is one family: every delta also gets a Holm-adjusted p-value over that task's fifteen

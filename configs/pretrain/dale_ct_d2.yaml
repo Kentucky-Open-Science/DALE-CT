@@ -1,4 +1,4 @@
-# DALE-CT-D2: DALE-CT-D1 plus dense abnormality targets: the auxiliary head also
+# DALE-CT-D2: DALE-CT-D1 plus dense abnormality supervision: the auxiliary head also
 # predicts ReXGroundingCT class coverage (use_rex true, aux_weight 0.1). The ReX terms
 # apply to ReX-positive slabs (the first slice of the slab lists a finding).
 # Paths: set DALECT_DATA_ROOT and DALECT_OUTPUT_ROOT (see README.md), or edit the

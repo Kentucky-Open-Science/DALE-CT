@@ -1,4 +1,4 @@
-# DALE-CT-D1: DALE-CT-G2 plus dense anatomy targets: an auxiliary linear head predicts
+# DALE-CT-D1: DALE-CT-G2 plus dense anatomy supervision: an auxiliary linear head predicts
 # TotalSegmentator class coverage for [CLS] and every patch token. aux_weight 0.05 with
 # use_rex false gives each TS term the weight 0.025, as in DALE-CT-D2.
 # Paths: set DALECT_DATA_ROOT and DALECT_OUTPUT_ROOT (see README.md), or edit the
